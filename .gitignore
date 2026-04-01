@@ -1,6 +1,6 @@
 node_modules/
 dist/
-.jobcli/
+.wbox/
 playwright-report/
 test-results/
 coverage/

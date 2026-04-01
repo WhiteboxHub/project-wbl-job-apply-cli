@@ -8,6 +8,8 @@ import {
 import { CliError } from "../utils/errors";
 import type { JobCliConfig } from "../config/types";
 import type { Logger } from "../utils/logger";
+import { typeHumanLike, waitHumanPause } from "./humanLike";
+import { registerBrowserSession, unregisterBrowserSession } from "./browserRegistry";
 
 const LOGIN_URL = "https://whitebox-learning.com/login";
 const DASHBOARD_URL = "https://whitebox-learning.com/user_dashboard";
@@ -20,7 +22,7 @@ export interface BrowserSession {
 
 export async function launchBrowser(
   config: JobCliConfig,
-  verbose: boolean
+  logger: Logger
 ): Promise<BrowserSession> {
   const browser = await chromium.launch({
     headless: config.automation.headless && !config.automation.debug,
@@ -33,18 +35,33 @@ export async function launchBrowser(
 
   const page = await context.newPage();
 
-  if (verbose) {
+  if (logger.isVerbose()) {
     page.on("console", (message) => {
-      console.log(`[BROWSER:${message.type()}] ${message.text()}`);
+      logger.verbose(`[BROWSER:${message.type()}] ${message.text()}`);
+    });
+    page.on("request", (request) => {
+      const url = request.url();
+      if (!url.startsWith("data:")) {
+        logger.verbose(`[REQUEST] ${request.method()} ${url}`);
+      }
+    });
+    page.on("response", (response) => {
+      const url = response.url();
+      if (!url.startsWith("data:")) {
+        logger.verbose(`[RESPONSE] ${response.status()} ${url}`);
+      }
     });
   }
 
-  return { browser, context, page };
+  const session = { browser, context, page };
+  registerBrowserSession(session);
+  return session;
 }
 
 export async function closeBrowser(session: BrowserSession): Promise<void> {
   await session.context.close();
   await session.browser.close();
+  unregisterBrowserSession(session);
 }
 
 async function firstVisibleLocator(page: Page, selectors: string[]): Promise<Locator> {
@@ -101,8 +118,10 @@ export async function login(
       'button:has-text("Sign in")'
     ]);
 
-    await usernameInput.fill(username);
-    await passwordInput.fill(password);
+    await typeHumanLike(page, usernameInput, username);
+    await waitHumanPause(page, 80, 180);
+    await typeHumanLike(page, passwordInput, password);
+    await waitHumanPause(page, 120, 260);
     await Promise.all([
       page.waitForLoadState("networkidle", { timeout: 45000 }).catch(() => undefined),
       submitButton.click()

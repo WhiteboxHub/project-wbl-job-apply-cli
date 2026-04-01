@@ -1,10 +1,10 @@
 {
-  "name": "jobcli",
+  "name": "wbox",
   "version": "1.0.0",
   "description": "CLI automation tool for Whitebox Learning job applications",
   "license": "MIT",
   "bin": {
-    "jobcli": "dist/index.js"
+    "wbox": "dist/index.js"
   },
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -13,7 +13,7 @@
     "install.sh",
     "install.ps1",
     "README.md",
-    "jobcli.example.config.json"
+    "wbox.example.config.json"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
@@ -31,10 +31,13 @@
     "chalk": "^5.4.1",
     "commander": "^13.1.0",
     "inquirer": "^12.4.2",
-    "keytar": "^7.9.0",
-    "ora": "^8.2.0",
     "openai": "^4.93.0",
-    "playwright": "^1.52.0"
+    "ora": "^8.2.0",
+    "playwright": "^1.52.0",
+    "winston": "^3.19.0"
+  },
+  "optionalDependencies": {
+    "keytar": "^7.9.0"
   },
   "devDependencies": {
     "@types/node": "^22.14.1",

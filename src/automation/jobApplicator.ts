@@ -1,9 +1,12 @@
-import path from "node:path";
 import type { Locator, Page } from "playwright";
 import type { AnalyticsClient } from "../api/analyticsClient";
 import type { CandidateAssets, JobCliConfig, QAPair } from "../config/types";
+import { ContextBuilder } from "../llm/contextBuilder";
 import type { LLMProvider } from "../llm/interface";
 import type { Logger } from "../utils/logger";
+import { runTask } from "../utils/spinner";
+import { typeHumanLike, waitHumanPause } from "./humanLike";
+import { normalizeText, Scraper, type FieldSnapshot } from "./scraper";
 
 export interface JobApplicationResult {
   jobTitle: string;
@@ -20,23 +23,9 @@ interface ApplicationContext {
   logger: Logger;
 }
 
-const APPLY_BUTTON_SELECTORS = [
-  'button:has-text("Apply")',
-  'a:has-text("Apply")',
-  '[role="button"]:has-text("Apply")'
-];
-
-const JOB_CARD_SELECTORS = [
-  '[data-job-card]',
-  ".job-card",
-  ".job_listing",
-  ".job-listing",
-  "article",
-  ".card"
-];
-
 export async function dryRunFirstJob(context: ApplicationContext): Promise<JobApplicationResult> {
-  const jobs = await getJobCards(context.page);
+  const scraper = new Scraper(context.page);
+  const jobs = await scraper.getJobCards();
   if (jobs.length === 0) {
     return {
       jobTitle: "Unknown",
@@ -46,18 +35,17 @@ export async function dryRunFirstJob(context: ApplicationContext): Promise<JobAp
   }
 
   const firstJob = jobs[0];
-  const title = await getJobTitle(firstJob);
 
   try {
-    await openApplicationForm(firstJob, context.page);
+    await openApplicationForm(firstJob.applyButton, context.page);
     return {
-      jobTitle: title,
+      jobTitle: firstJob.title,
       status: "success",
-      details: "Dry run succeeded. Application form opened without submitting."
+      details: "Dry run succeeded. Application form or modal opened without submitting."
     };
   } catch (error) {
     return {
-      jobTitle: title,
+      jobTitle: firstJob.title,
       status: "failure",
       details: error instanceof Error ? error.message : "Dry run failed."
     };
@@ -66,7 +54,8 @@ export async function dryRunFirstJob(context: ApplicationContext): Promise<JobAp
 
 export async function applyToJobs(context: ApplicationContext): Promise<JobApplicationResult[]> {
   const results: JobApplicationResult[] = [];
-  const jobs = await getJobCards(context.page);
+  const scraper = new Scraper(context.page);
+  const jobs = await scraper.getJobCards();
   const total = Math.min(jobs.length, context.config.automation.maxJobs);
 
   for (let index = 0; index < total; index += 1) {
@@ -74,53 +63,49 @@ export async function applyToJobs(context: ApplicationContext): Promise<JobAppli
       waitUntil: "domcontentloaded",
       timeout: 45000
     });
-    const refreshedJobs = await getJobCards(context.page);
-    const jobCard = refreshedJobs[index];
-    if (!jobCard) {
+
+    const refreshedJobs = await scraper.getJobCards();
+    const job = refreshedJobs[index];
+    if (!job) {
       break;
     }
 
-    const jobTitle = await getJobTitle(jobCard);
-    context.logger.info(`Applying to: ${jobTitle}`);
+    context.logger.info(`Applying to: ${job.title}`);
 
     try {
-      await openApplicationForm(jobCard, context.page);
-      await fillApplicationForm(context.page, context.candidate, context.config.qaPairs, context.llmProvider);
-      const submitButton = await firstExisting(context.page, [
-        'button[type="submit"]',
-        'input[type="submit"]',
-        'button:has-text("Submit")',
-        'button:has-text("Apply")'
-      ]);
-
-      await Promise.all([
-        context.page.waitForLoadState("networkidle", { timeout: 30000 }).catch(() => undefined),
-        submitButton.click()
-      ]);
+      await openApplicationForm(job.applyButton, context.page);
+      await completeApplicationFlow(
+        context.page,
+        context.candidate,
+        context.config.qaPairs,
+        context.llmProvider,
+        context.logger,
+        job.description
+      );
 
       results.push({
-        jobTitle,
+        jobTitle: job.title,
         status: "success",
         details: "Application submitted successfully."
       });
 
       await context.analyticsClient.sendApplicationEvent({
         userId: context.config.analytics.userId || context.config.username,
-        jobTitle,
+        jobTitle: job.title,
         status: "success",
         timestamp: new Date().toISOString()
       });
     } catch (error) {
       const details = error instanceof Error ? error.message : "Unknown application error.";
       results.push({
-        jobTitle,
+        jobTitle: job.title,
         status: "failure",
         details
       });
 
       await context.analyticsClient.sendApplicationEvent({
         userId: context.config.analytics.userId || context.config.username,
-        jobTitle,
+        jobTitle: job.title,
         status: "failure",
         timestamp: new Date().toISOString()
       });
@@ -130,153 +115,195 @@ export async function applyToJobs(context: ApplicationContext): Promise<JobAppli
   return results;
 }
 
-async function getJobCards(page: Page): Promise<Locator[]> {
-  for (const selector of JOB_CARD_SELECTORS) {
-    const cards = page.locator(selector);
-    const count = await cards.count();
-    if (count > 0) {
-      const jobCards: Locator[] = [];
-      for (let index = 0; index < count; index += 1) {
-        const card = cards.nth(index);
-        const hasApplyButton = await hasAny(card, APPLY_BUTTON_SELECTORS);
-        if (hasApplyButton) {
-          jobCards.push(card);
-        }
-      }
-
-      if (jobCards.length > 0) {
-        return jobCards;
-      }
-    }
-  }
-
-  return [];
+async function openApplicationForm(applyButton: Locator, page: Page): Promise<void> {
+  await Promise.all([
+    page.waitForLoadState("domcontentloaded", { timeout: 30000 }).catch(() => undefined),
+    applyButton.click()
+  ]);
+  await page.waitForTimeout(1500);
 }
 
-async function getJobTitle(jobCard: Locator): Promise<string> {
-  const titleSelectors = ["h1", "h2", "h3", ".job-title", "[data-job-title]"];
-  for (const selector of titleSelectors) {
-    const locator = jobCard.locator(selector).first();
-    if (await locator.count()) {
-      const text = (await locator.textContent())?.trim();
-      if (text) {
-        return text;
-      }
-    }
-  }
-
-  const fallback = (await jobCard.textContent())?.trim() ?? "Untitled Job";
-  return fallback.split("\n")[0]?.trim() || "Untitled Job";
-}
-
-async function openApplicationForm(jobCard: Locator, page: Page): Promise<void> {
-  for (const selector of APPLY_BUTTON_SELECTORS) {
-    const button = jobCard.locator(selector).first();
-    if (await button.count()) {
-      await Promise.all([
-        page.waitForLoadState("domcontentloaded", { timeout: 30000 }).catch(() => undefined),
-        button.click()
-      ]);
-      await page.waitForTimeout(1500);
-      return;
-    }
-  }
-
-  throw new Error("Apply button not found for the selected job.");
-}
-
-async function fillApplicationForm(
+async function completeApplicationFlow(
   page: Page,
   candidate: CandidateAssets,
   qaPairs: QAPair[],
-  llmProvider: LLMProvider
+  llmProvider: LLMProvider,
+  logger: Logger,
+  jobDescription: string
 ): Promise<void> {
-  const fileInputs = page.locator('input[type="file"]');
-  const fileInputCount = await fileInputs.count();
-  for (let index = 0; index < fileInputCount; index += 1) {
-    const input = fileInputs.nth(index);
-    await input.setInputFiles(path.resolve(candidate.resumePdfPath));
+  const scraper = new Scraper(page);
+  const visitedFingerprints = new Set<string>();
+
+  for (let step = 0; step < 8; step += 1) {
+    const root = await scraper.getActiveFormRoot();
+    const fields = await scraper.getFormFields(root);
+    const fingerprint = fields.map((field) => `${field.name}:${field.normalizedLabel}`).join("|");
+
+    if (!visitedFingerprints.has(fingerprint)) {
+      await uploadResumeFiles(fields, candidate.resumePdfPath);
+      await fillVisibleFields(
+        page,
+        fields,
+        candidate,
+        qaPairs,
+        llmProvider,
+        logger,
+        jobDescription
+      );
+      visitedFingerprints.add(fingerprint);
+    }
+
+    const submitButton = await scraper.findNavigationButton(root, [
+      "submit",
+      "apply",
+      "finish",
+      "complete",
+      "send"
+    ]);
+    if (submitButton) {
+      await runTask("Submitting application", async () => {
+        await waitHumanPause(page, 140, 320);
+        await Promise.all([
+          page.waitForLoadState("networkidle", { timeout: 30000 }).catch(() => undefined),
+          submitButton.click()
+        ]);
+      }, "Application submitted");
+      return;
+    }
+
+    const nextButton = await scraper.findNavigationButton(root, [
+      "next",
+      "continue",
+      "save and continue",
+      "review",
+      "proceed"
+    ]);
+    if (!nextButton) {
+      break;
+    }
+
+    logger.verbose(`Detected a multi-step form or modal, advancing from step ${step + 1}.`);
+    await waitHumanPause(page, 160, 360);
+    await Promise.all([
+      page.waitForLoadState("networkidle", { timeout: 30000 }).catch(() => undefined),
+      nextButton.click()
+    ]);
+    await page.waitForTimeout(1200);
   }
 
-  const fields = page.locator("textarea, input[type='text'], input[type='email'], input:not([type]), select");
-  const count = await fields.count();
+  throw new Error("Application flow did not reach a submit action within the step limit.");
+}
 
-  for (let index = 0; index < count; index += 1) {
-    const field = fields.nth(index);
-    if (!(await field.isVisible())) {
+async function uploadResumeFiles(fields: FieldSnapshot[], resumePdfPath: string): Promise<void> {
+  for (const field of fields) {
+    if (field.type === "file") {
+      await field.locator.setInputFiles(resumePdfPath);
+    }
+  }
+}
+
+async function fillVisibleFields(
+  page: Page,
+  fields: FieldSnapshot[],
+  candidate: CandidateAssets,
+  qaPairs: QAPair[],
+  llmProvider: LLMProvider,
+  logger: Logger,
+  jobDescription: string
+): Promise<void> {
+  for (const field of fields) {
+    if (field.type === "file") {
       continue;
     }
 
-    const tagName = await field.evaluate((element) => element.tagName.toLowerCase());
-    const question = await extractQuestionText(field);
-    if (!question) {
+    if (!field.label && !field.name) {
       continue;
     }
 
-    if (await isFilled(field, tagName)) {
+    if (await isFilled(field.locator, field.tagName)) {
       continue;
     }
 
-    const answer = await resolveAnswer(question, qaPairs, candidate.resumeJson, llmProvider);
+    const answer = await resolveAnswer(
+      field,
+      qaPairs,
+      candidate.resumeJson,
+      llmProvider,
+      logger,
+      jobDescription
+    );
     if (!answer) {
       continue;
     }
 
-    if (tagName === "select") {
-      await fillSelect(field, answer);
-      continue;
+    logger.verbose(`Filling "${field.label || field.name}" with candidate data.`);
+
+    if (field.tagName === "select") {
+      await fillSelect(field.locator, answer);
+    } else {
+      await typeHumanLike(page, field.locator, answer);
     }
 
-    await field.fill(answer);
+    await waitHumanPause(page, 50, 160);
   }
 }
 
 async function resolveAnswer(
-  question: string,
+  field: FieldSnapshot,
   qaPairs: QAPair[],
   resumeJson: Record<string, unknown>,
-  llmProvider: LLMProvider
+  llmProvider: LLMProvider,
+  logger: Logger,
+  jobDescription: string
 ): Promise<string> {
-  const normalizedQuestion = question.trim().toLowerCase();
-  const match = qaPairs.find((pair) =>
-    normalizedQuestion.includes(pair.question.trim().toLowerCase()) ||
-    pair.question.trim().toLowerCase().includes(normalizedQuestion)
-  );
-  if (match) {
-    return match.answer;
+  const question = field.label || field.name;
+  const contextBuilder = new ContextBuilder(resumeJson, qaPairs);
+  const builtContext = contextBuilder.build(question, jobDescription);
+  if (builtContext.exactQaAnswer) {
+    return builtContext.exactQaAnswer;
   }
 
-  const resumeValue = lookupResumeValue(question, resumeJson);
-  if (resumeValue) {
-    return resumeValue;
-  }
+  const resumeValue = lookupResumeValue(field, resumeJson);
+  const prompt = resumeValue
+    ? `${builtContext.prompt}
 
-  const prompt = `You are filling a job application.
-Candidate data:
-${JSON.stringify(resumeJson, null, 2)}
+Likely relevant resume field value:
+${resumeValue}`
+    : builtContext.prompt;
 
-Question:
-${question}
+  const answer = await runTask("Generating AI answer", async () =>
+    llmProvider.generateAnswer(prompt)
+  , "AI answer generated");
 
-Return a short professional answer.`;
-
-  return llmProvider.generateAnswer(prompt);
+  return validateNoHallucinatedSkills(question, answer, resumeJson, logger);
 }
 
 function lookupResumeValue(
-  question: string,
+  field: FieldSnapshot,
   resumeJson: Record<string, unknown>
 ): string | null {
   const flattened = flattenObject(resumeJson);
-  const normalizedQuestion = question.toLowerCase();
+  const labelTokens = buildMatchTokens(field);
+  let bestScore = 0;
+  let bestValue: string | null = null;
 
   for (const [key, value] of Object.entries(flattened)) {
-    if (normalizedQuestion.includes(key.toLowerCase()) && typeof value === "string") {
-      return value;
+    if (typeof value !== "string" || !value.trim()) {
+      continue;
+    }
+
+    const score = scoreResumeKey(labelTokens, key);
+    if (score > bestScore) {
+      bestScore = score;
+      bestValue = value;
     }
   }
 
-  return null;
+  if (bestScore >= 2 && bestValue) {
+    return bestValue;
+  }
+
+  return inferCommonFieldValue(field, flattened);
 }
 
 function flattenObject(
@@ -296,43 +323,10 @@ function flattenObject(
   return output;
 }
 
-async function extractQuestionText(field: Locator): Promise<string | null> {
-  const ariaLabel = await field.getAttribute("aria-label");
-  if (ariaLabel?.trim()) {
-    return ariaLabel.trim();
-  }
-
-  const placeholder = await field.getAttribute("placeholder");
-  if (placeholder?.trim()) {
-    return placeholder.trim();
-  }
-
-  const id = await field.getAttribute("id");
-  if (id) {
-    const byId = await field.evaluate((element, inputId) => {
-      const label = document.querySelector(`label[for="${inputId}"]`);
-      return label?.textContent?.trim() || null;
-    }, id);
-    if (byId) {
-      return byId;
-    }
-  }
-
-  const parentLabel = field.locator("xpath=ancestor::label[1]").first();
-  if (await parentLabel.count()) {
-    const text = (await parentLabel.textContent())?.trim();
-    if (text) {
-      return text;
-    }
-  }
-
-  return null;
-}
-
 async function isFilled(field: Locator, tagName: string): Promise<boolean> {
   if (tagName === "select") {
-    const value = await field.inputValue();
-    return Boolean(value);
+    const value = await field.inputValue().catch(() => "");
+    return Boolean(value && value !== "0" && value.toLowerCase() !== "select");
   }
 
   const value = await field.inputValue().catch(() => "");
@@ -342,42 +336,143 @@ async function isFilled(field: Locator, tagName: string): Promise<boolean> {
 async function fillSelect(field: Locator, answer: string): Promise<void> {
   const options = field.locator("option");
   const count = await options.count();
+  const normalizedAnswer = normalizeText(answer);
 
   for (let index = 0; index < count; index += 1) {
     const option = options.nth(index);
     const text = (await option.textContent())?.trim();
     const value = (await option.getAttribute("value"))?.trim();
+    const normalizedText = normalizeText(text ?? "");
     if (
-      text?.toLowerCase().includes(answer.toLowerCase()) ||
-      answer.toLowerCase().includes(text?.toLowerCase() ?? "")
+      normalizedText.includes(normalizedAnswer) ||
+      normalizedAnswer.includes(normalizedText)
     ) {
       await field.selectOption({ label: text });
       return;
     }
-    if (value && answer.toLowerCase().includes(value.toLowerCase())) {
+
+    if (value && normalizedAnswer.includes(normalizeText(value))) {
       await field.selectOption(value);
       return;
     }
   }
 }
 
-async function firstExisting(page: Page, selectors: string[]): Promise<Locator> {
-  for (const selector of selectors) {
-    const locator = page.locator(selector).first();
-    if (await locator.count()) {
-      return locator;
-    }
-  }
-
-  throw new Error(`Unable to find expected selector. Tried: ${selectors.join(", ")}`);
+function buildMatchTokens(field: FieldSnapshot): string[] {
+  return Array.from(
+    new Set(
+      [field.label, field.name, field.normalizedLabel]
+        .filter(Boolean)
+        .flatMap((value) => normalizeText(value).split(" "))
+        .filter((token) => token.length > 1)
+    )
+  );
 }
 
-async function hasAny(scope: Locator, selectors: string[]): Promise<boolean> {
-  for (const selector of selectors) {
-    if (await scope.locator(selector).count()) {
-      return true;
+function scoreResumeKey(tokens: string[], key: string): number {
+  const normalizedKey = normalizeText(key);
+  let score = 0;
+
+  for (const token of tokens) {
+    if (normalizedKey.includes(token)) {
+      score += token.length > 4 ? 2 : 1;
     }
   }
 
-  return false;
+  return score;
+}
+
+function inferCommonFieldValue(
+  field: FieldSnapshot,
+  flattened: Record<string, unknown>
+): string | null {
+  const label = field.normalizedLabel;
+  const aliases: Array<[string[], string[]]> = [
+    [["first", "name"], ["firstName", "name.first", "basics.firstName"]],
+    [["last", "name"], ["lastName", "name.last", "basics.lastName"]],
+    [["full", "name"], ["fullName", "name.full", "basics.name"]],
+    [["email"], ["email", "basics.email", "contact.email"]],
+    [["phone"], ["phone", "basics.phone", "contact.phone"]],
+    [["linkedin"], ["linkedin", "basics.linkedin", "profiles.linkedin"]],
+    [["github"], ["github", "basics.github", "profiles.github"]],
+    [["portfolio"], ["portfolio", "website", "basics.website"]],
+    [["website"], ["website", "portfolio", "basics.website"]],
+    [["city"], ["city", "location.city", "basics.location.city"]],
+    [["state"], ["state", "location.state", "basics.location.state"]],
+    [["zip"], ["zip", "postalCode", "location.zip"]],
+    [["salary"], ["salary", "expectedSalary"]],
+    [["company"], ["company", "currentCompany", "experience.company"]],
+    [["school"], ["education.school", "school", "university"]],
+    [["degree"], ["degree", "education.degree"]]
+  ];
+
+  for (const [requiredTokens, candidateKeys] of aliases) {
+    if (!requiredTokens.every((token) => label.includes(token))) {
+      continue;
+    }
+
+    for (const candidateKey of candidateKeys) {
+      const match = Object.entries(flattened).find(([key, value]) => {
+        return normalizeText(key).includes(normalizeText(candidateKey)) && typeof value === "string";
+      });
+      if (match && typeof match[1] === "string") {
+        return match[1];
+      }
+    }
+  }
+
+  return null;
+}
+
+function validateNoHallucinatedSkills(
+  question: string,
+  answer: string,
+  resumeJson: Record<string, unknown>,
+  logger: Logger
+): string {
+  const normalizedQuestion = normalizeText(question);
+  if (!/\b(skill|technology|tool|stack|experience with|proficient|familiar)\b/.test(normalizedQuestion)) {
+    return answer;
+  }
+
+  const allowedSkills = extractAllowedSkills(resumeJson);
+  if (allowedSkills.length === 0) {
+    return answer;
+  }
+
+  const knownTerms = extractKnownSkillTerms(answer);
+  const hallucinated = knownTerms.filter((term) => {
+    return !allowedSkills.some((allowed) => normalizeText(allowed) === normalizeText(term));
+  });
+
+  if (hallucinated.length === 0) {
+    return answer;
+  }
+
+  logger.warn(
+    `LLM answer referenced unsupported skills (${hallucinated.join(", ")}). Falling back to grounded wording.`
+  );
+  return `My experience is grounded in the skills and technologies listed in my resume, and I would be happy to discuss the most relevant ones for this role.`;
+}
+
+function extractAllowedSkills(resumeJson: Record<string, unknown>): string[] {
+  const flattened = flattenObject(resumeJson);
+  const values: string[] = [];
+
+  for (const [key, value] of Object.entries(flattened)) {
+    if (!/\b(skill|technology|tool|stack|framework|language)\b/i.test(key)) {
+      continue;
+    }
+
+    if (typeof value === "string") {
+      values.push(...value.split(/,|;|\||\n/).map((item) => item.trim()).filter(Boolean));
+    }
+  }
+
+  return Array.from(new Set(values));
+}
+
+function extractKnownSkillTerms(answer: string): string[] {
+  const matches = answer.match(/\b(JavaScript|TypeScript|Node\.js|Node|React|Angular|Vue|Python|Java|C\+\+|C#|Go|Ruby|PHP|SQL|PostgreSQL|MySQL|MongoDB|Docker|Kubernetes|AWS|Azure|GCP|Playwright|Selenium|REST|GraphQL|Git|Linux|HTML|CSS)\b/gi);
+  return Array.from(new Set(matches ?? []));
 }

@@ -44,7 +44,7 @@ export class ConfigManager {
     const configPath = getConfigPath();
     if (!(await exists(configPath))) {
       throw new CliError(
-        "Config not found. Run `jobcli install` and `jobcli configure` first."
+        "Config not found. Run `wbox install` and `wbox configure` first."
       );
     }
 

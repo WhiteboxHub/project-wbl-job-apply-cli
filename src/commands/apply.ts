@@ -1,38 +1,59 @@
+import type { Command } from "commander";
 import { AnalyticsClient } from "../api/analyticsClient";
 import { closeBrowser, launchBrowser, login, openDashboard } from "../automation/browser";
 import { applyToJobs } from "../automation/jobApplicator";
 import { ConfigManager } from "../config/configManager";
 import { SecretsManager } from "../config/secrets";
+import { validateConfig } from "../config/validateConfig";
 import { createLLMProvider } from "../llm/factory";
 import type { Logger } from "../utils/logger";
-import { CliError } from "../utils/errors";
+import { runTask } from "../utils/spinner";
 
-export async function runApplyCommand(logger: Logger, verbose: boolean): Promise<void> {
+export function registerApplyCommand(program: Command, logger: Logger): void {
+  program
+    .command("apply")
+    .description("Log in, discover jobs, fill applications, submit, and emit analytics.")
+    .action(async () => {
+      await runApplyCommand(logger);
+    });
+}
+
+async function runApplyCommand(logger: Logger): Promise<void> {
   const configManager = new ConfigManager();
   const secretsManager = new SecretsManager();
   const config = await configManager.loadConfig();
   const secrets = await secretsManager.loadSecrets();
 
-  if (!secrets.password) {
-    throw new CliError("Missing saved password. Run `jobcli configure`.");
-  }
+  await validateConfig(config, secrets, {
+    requireCredentials: true,
+    requireResume: true,
+    requireProviderKey: true
+  });
 
   const llmProvider = createLLMProvider(config, secrets);
   const analyticsClient = new AnalyticsClient(config.analytics, secrets.analyticsApiToken);
   const candidate = await configManager.loadCandidateAssets(config);
-  const session = await launchBrowser(config, verbose);
+  const session = await launchBrowser(config, logger);
 
   try {
-    await login(session.page, config.username, secrets.password, logger);
-    await openDashboard(session.page);
-    const results = await applyToJobs({
-      page: session.page,
-      config,
-      candidate,
-      llmProvider,
-      analyticsClient,
-      logger
-    });
+    await runTask("Checking login", async () => {
+      await login(session.page, config.username, secrets.password!, logger);
+    }, "Login succeeded");
+
+    await runTask("Opening dashboard", async () => {
+      await openDashboard(session.page);
+    }, "Dashboard ready");
+
+    const results = await runTask("Applying to available jobs", async () => {
+      return applyToJobs({
+        page: session.page,
+        config,
+        candidate,
+        llmProvider,
+        analyticsClient,
+        logger
+      });
+    }, "Job application run completed");
 
     const successCount = results.filter((result) => result.status === "success").length;
     const failureCount = results.length - successCount;

@@ -1,12 +1,23 @@
 import inquirer from "inquirer";
 import path from "node:path";
+import type { Command } from "commander";
 import { ConfigManager, DEFAULT_CONFIG } from "../config/configManager";
 import { SecretsManager } from "../config/secrets";
-import type { JobCliConfig, QAPair } from "../config/types";
-import type { Logger } from "../utils/logger";
+import type { JobCliConfig, QAPair, SecretsConfig } from "../config/types";
+import { validateConfig } from "../config/validateConfig";
 import { exists } from "../utils/fs";
+import type { Logger } from "../utils/logger";
 
-export async function runConfigureCommand(logger: Logger): Promise<void> {
+export function registerConfigureCommand(program: Command, logger: Logger): void {
+  program
+    .command("configure")
+    .description("Interactively configure credentials, resume data, and provider settings.")
+    .action(async () => {
+      await runConfigureCommand(logger);
+    });
+}
+
+async function runConfigureCommand(logger: Logger): Promise<void> {
   const configManager = new ConfigManager();
   const secretsManager = new SecretsManager();
 
@@ -171,22 +182,34 @@ export async function runConfigureCommand(logger: Logger): Promise<void> {
     }
   };
 
+  const secrets: SecretsConfig = {
+    password: credentials.password,
+    openaiApiKey: llmAnswers.openaiApiKey?.trim() || undefined,
+    geminiApiKey: llmAnswers.geminiApiKey?.trim() || undefined,
+    analyticsApiToken: analyticsToggle.enabled
+      ? analyticsAnswers.analyticsApiToken?.trim() || undefined
+      : undefined
+  };
+
+  await validateConfig(config, secrets, {
+    requireCredentials: true,
+    requireResume: true,
+    requireProviderKey: true
+  });
+
   await configManager.saveConfig(config);
   await secretsManager.setSecret("password", credentials.password);
 
-  if (llmAnswers.openaiApiKey?.trim()) {
-    await secretsManager.setSecret("openaiApiKey", llmAnswers.openaiApiKey.trim());
+  if (secrets.openaiApiKey) {
+    await secretsManager.setSecret("openaiApiKey", secrets.openaiApiKey);
   }
 
-  if (llmAnswers.geminiApiKey?.trim()) {
-    await secretsManager.setSecret("geminiApiKey", llmAnswers.geminiApiKey.trim());
+  if (secrets.geminiApiKey) {
+    await secretsManager.setSecret("geminiApiKey", secrets.geminiApiKey);
   }
 
-  if (analyticsToggle.enabled && analyticsAnswers.analyticsApiToken?.trim()) {
-    await secretsManager.setSecret(
-      "analyticsApiToken",
-      analyticsAnswers.analyticsApiToken.trim()
-    );
+  if (secrets.analyticsApiToken) {
+    await secretsManager.setSecret("analyticsApiToken", secrets.analyticsApiToken);
   }
 
   logger.success("Configuration saved successfully.");

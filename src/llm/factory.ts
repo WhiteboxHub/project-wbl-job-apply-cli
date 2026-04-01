@@ -10,14 +10,14 @@ export function createLLMProvider(
 ): LLMProvider {
   if (config.llm.provider === "openai") {
     if (!secrets.openaiApiKey) {
-      throw new CliError("Missing OpenAI API key. Run `jobcli configure`.");
+      throw new CliError("Missing OpenAI API key. Run `wbox configure`.");
     }
 
     return new OpenAIProvider(secrets.openaiApiKey, config.llm.openaiModel);
   }
 
   if (!secrets.geminiApiKey) {
-    throw new CliError("Missing Gemini API key. Run `jobcli configure`.");
+    throw new CliError("Missing Gemini API key. Run `wbox configure`.");
   }
 
   return new GeminiProvider(secrets.geminiApiKey, config.llm.geminiModel);
