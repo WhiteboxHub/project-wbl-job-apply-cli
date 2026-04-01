@@ -1,0 +1,44 @@
+{
+  "name": "jobcli",
+  "version": "1.0.0",
+  "description": "CLI automation tool for Whitebox Learning job applications",
+  "license": "MIT",
+  "bin": {
+    "jobcli": "dist/index.js"
+  },
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "files": [
+    "dist",
+    "install.sh",
+    "install.ps1",
+    "README.md",
+    "jobcli.example.config.json"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "clean": "rm -rf dist",
+    "dev": "tsx src/index.ts",
+    "start": "node dist/index.js",
+    "prepare": "npm run build"
+  },
+  "engines": {
+    "node": ">=18.18.0"
+  },
+  "dependencies": {
+    "@google/generative-ai": "^0.24.1",
+    "axios": "^1.8.4",
+    "chalk": "^5.4.1",
+    "commander": "^13.1.0",
+    "inquirer": "^12.4.2",
+    "keytar": "^7.9.0",
+    "ora": "^8.2.0",
+    "openai": "^4.93.0",
+    "playwright": "^1.52.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.14.1",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.3"
+  }
+}

@@ -1,0 +1,11 @@
+node_modules/
+dist/
+.jobcli/
+playwright-report/
+test-results/
+coverage/
+*.log
+.env
+.env.*
+.DS_Store
+Thumbs.db

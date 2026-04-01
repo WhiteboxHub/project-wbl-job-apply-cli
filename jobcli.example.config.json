@@ -1,0 +1,30 @@
+{
+  "username": "candidate@example.com",
+  "resumePdfPath": "/Users/example/Documents/resume.pdf",
+  "resumeJsonPath": "/Users/example/Documents/resume.json",
+  "qaPairs": [
+    {
+      "question": "Are you authorized to work in the United States?",
+      "answer": "Yes, I am authorized to work in the United States."
+    },
+    {
+      "question": "Do you require sponsorship now or in the future?",
+      "answer": "No, I do not require sponsorship."
+    }
+  ],
+  "llm": {
+    "provider": "openai",
+    "openaiModel": "gpt-5-mini",
+    "geminiModel": "gemini-1.5-flash"
+  },
+  "analytics": {
+    "baseUrl": "https://api.example.com",
+    "userId": "candidate@example.com",
+    "enabled": true
+  },
+  "automation": {
+    "headless": true,
+    "debug": false,
+    "maxJobs": 10
+  }
+}
