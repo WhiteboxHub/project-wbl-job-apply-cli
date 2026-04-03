@@ -36,37 +36,40 @@ async function runApplyCommand(logger: Logger): Promise<void> {
   const session = await launchBrowser(config, logger);
 
   try {
-    await runTask("Checking login", async () => {
-      await login(session.page, config.username, secrets.password!, logger);
-    }, "Login succeeded");
+    try {
+      await runTask("Checking login", async () => {
+        await login(session.page, config.username, secrets.password!, logger);
+      }, "Login succeeded");
 
-    await runTask("Opening dashboard", async () => {
-      await openDashboard(session.page);
-    }, "Dashboard ready");
+      const results = await runTask("Applying to available jobs", async () => {
+        return applyToJobs({
+          browserContext: session.context,
+          discoveryPage: session.page,
+          config,
+          candidate,
+          llmProvider,
+          analyticsClient,
+          logger
+        });
+      }, "Job application run completed");
 
-    const results = await runTask("Applying to available jobs", async () => {
-      return applyToJobs({
-        page: session.page,
-        config,
-        candidate,
-        llmProvider,
-        analyticsClient,
-        logger
-      });
-    }, "Job application run completed");
+      const successCount = results.filter((result) => result.status === "success").length;
+      const failureCount = results.length - successCount;
 
-    const successCount = results.filter((result) => result.status === "success").length;
-    const failureCount = results.length - successCount;
-
-    for (const result of results) {
-      if (result.status === "success") {
-        logger.success(`${result.jobTitle}: ${result.details}`);
-      } else {
-        logger.error(`${result.jobTitle}: ${result.details}`);
+      for (const result of results) {
+        if (result.status === "success") {
+          logger.success(`${result.jobTitle}: ${result.details}`);
+        } else {
+          logger.error(`${result.jobTitle}: ${result.details}`);
+        }
       }
-    }
 
-    logger.info(`Completed run. Success: ${successCount}, Failure: ${failureCount}`);
+      logger.info(`Completed run. Success: ${successCount}, Failure: ${failureCount}`);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "An unexpected error occurred during the apply command.";
+      logger.error(`Fatal error: ${message}`);
+      // Don't re-throw, just let the finally block close the browser
+    }
   } finally {
     await closeBrowser(session);
   }

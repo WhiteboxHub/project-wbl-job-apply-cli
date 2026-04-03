@@ -97,9 +97,23 @@ export async function login(
   password: string,
   logger: Logger
 ): Promise<void> {
+  const isActuallyLoggedIn = async () => {
+    const url = page.url();
+    if (!url.includes("/user_dashboard")) return false;
+    const pleaseLoginText = page.locator('text="Please log in to view this page"');
+    const loginButton = page.locator('button:has-text("Login"), a:has-text("Login")');
+    return !(await pleaseLoginText.isVisible()) && !(await loginButton.count() > 1);
+  };
+
   await retry(async () => {
     logger.verbose(`Navigating to ${LOGIN_URL}`);
     await page.goto(LOGIN_URL, { waitUntil: "domcontentloaded", timeout: 45000 });
+
+    // Check if we were redirected to dashboard (already logged in)
+    if (await isActuallyLoggedIn()) {
+      logger.info("Redirected to dashboard. Already logged in.");
+      return;
+    }
 
     const usernameInput = await firstVisibleLocator(page, [
       'input[name="username"]',
@@ -122,16 +136,22 @@ export async function login(
     await waitHumanPause(page, 80, 180);
     await typeHumanLike(page, passwordInput, password);
     await waitHumanPause(page, 120, 260);
+
     await Promise.all([
-      page.waitForLoadState("networkidle", { timeout: 45000 }).catch(() => undefined),
+      page.waitForNavigation({ waitUntil: "networkidle", timeout: 45000 }).catch(() => undefined),
       submitButton.click()
     ]);
 
-    await page.goto(DASHBOARD_URL, { waitUntil: "domcontentloaded", timeout: 45000 });
-
-    if (!page.url().includes("/user_dashboard")) {
-      throw new CliError("Login failed. Dashboard was not reached.");
+    // Ensure we are on the dashboard and actually see content
+    if (!(await isActuallyLoggedIn())) {
+      await page.goto(DASHBOARD_URL, { waitUntil: "networkidle", timeout: 45000 });
     }
+
+    if (!(await isActuallyLoggedIn())) {
+      throw new CliError("Login failed. Dashboard content not accessible even after login.");
+    }
+
+    logger.info("Login verified.");
   });
 }
 

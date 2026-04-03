@@ -52,7 +52,7 @@ async function runTestCommand(logger: Logger): Promise<void> {
 
     const dryRun = await runTask("Opening a dry-run application", async () => {
       return dryRunFirstJob({
-        page: session.page,
+        browserContext: session.context,
         config,
         candidate,
         llmProvider,

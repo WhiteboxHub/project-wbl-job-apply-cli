@@ -31,8 +31,14 @@ npm install
 echo "Building wbox..."
 npm run build
 
+echo "Setting executable permissions..."
+chmod +x dist/index.js
+
 echo "Installing wbox globally..."
-npm install -g .
+if ! npm install -g .; then
+  echo "Global installation failed. Attempting with sudo..."
+  sudo npm install -g .
+fi
 
 echo "Installing Playwright Chromium browser..."
 npx playwright install chromium

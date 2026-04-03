@@ -5,6 +5,7 @@ export interface JobCardSnapshot {
   title: string;
   description: string;
   applyButton: Locator;
+  url?: string;
 }
 
 export interface FieldSnapshot {
@@ -19,6 +20,7 @@ export interface FieldSnapshot {
 
 const JOB_CARD_SELECTORS = [
   '[data-job-card]',
+  ".ag-row",
   ".job-card",
   ".job_listing",
   ".job-listing",
@@ -31,8 +33,21 @@ const JOB_CARD_SELECTORS = [
 const APPLY_BUTTON_SELECTORS = [
   'button:has-text("Apply")',
   'button:has-text("Quick Apply")',
+  'button:has-text("Easy Apply")',
+  'button:has-text("Apply Now")',
+  'button:has-text("Submit Application")',
   'a:has-text("Apply")',
-  '[role="button"]:has-text("Apply")'
+  'a:has-text("Apply Now")',
+  'a:has-text("Easy Apply")',
+  '[role="button"]:has-text("Apply")',
+  '[role="button"]:has-text("Apply Now")',
+  '[role="button"]:has-text("Easy Apply")',
+  '[data-automation-id*="apply" i]',
+  '[data-automation-id*="Apply"]',
+  '[data-automation-id*="manual" i]',
+  '.ag-cell a[href*="apply"]',
+  '.ag-cell a:has-text("Apply")',
+  'a.ag-link'
 ];
 
 const FORM_ROOT_SELECTORS = [
@@ -53,14 +68,22 @@ const FIELD_SELECTORS = [
   "input[type='number']",
   "input[type='url']",
   "input:not([type])",
-  "input[type='file']"
+  "input[type='file']",
+  "input[type='radio']",
+  "input[type='checkbox']"
 ].join(", ");
 
 export class Scraper {
-  public constructor(private readonly page: Page) {}
+  public constructor(private readonly page: Page) { }
 
   public async getJobCards(): Promise<JobCardSnapshot[]> {
     for (const selector of JOB_CARD_SELECTORS) {
+      // Wait for the selector to be at least present on the page (with a short timeout)
+      const isPresent = await this.page.waitForSelector(selector, { timeout: 5000 }).catch(() => null);
+      if (!isPresent) {
+        continue;
+      }
+
       const cards = this.page.locator(selector);
       const count = await cards.count();
       if (count === 0) {
@@ -70,6 +93,12 @@ export class Scraper {
       const snapshots: JobCardSnapshot[] = [];
       for (let index = 0; index < count; index += 1) {
         const locator = cards.nth(index);
+
+        // Ensure the card is actually visible and has content before processing
+        if (!(await locator.isVisible().catch(() => false))) {
+          continue;
+        }
+
         const applyButton = await this.findApplyButton(locator);
         if (!applyButton) {
           continue;
@@ -79,7 +108,8 @@ export class Scraper {
           locator,
           title: await this.getJobTitle(locator),
           description: await this.getJobDescription(locator),
-          applyButton
+          applyButton,
+          url: await this.getJobUrl(applyButton)
         });
       }
 
@@ -145,18 +175,21 @@ export class Scraper {
   public async getJobTitle(jobCard: Locator): Promise<string> {
     const titleSelectors = [
       "[data-job-title]",
-      ".job-title",
-      ".card-title",
-      "h1",
-      "h2",
-      "h3"
+      ".ag-cell[col-id='title']",
+      ".ag-cell-value",
+      ".job-card",
+      ".job-listing",
+      "[role='listitem']",
+      ".ag-row",
+      "[role='row']",
+      "tr"
     ];
 
     for (const selector of titleSelectors) {
       const locator = jobCard.locator(selector).first();
       if (await locator.count()) {
         const text = (await locator.textContent())?.trim();
-        if (text) {
+        if (text && text.length > 3) { // Avoid tiny icon strings
           return text;
         }
       }
@@ -164,6 +197,17 @@ export class Scraper {
 
     const fallback = (await jobCard.textContent())?.trim() ?? "Untitled Job";
     return fallback.split("\n")[0]?.trim() || "Untitled Job";
+  }
+
+  public async getJobUrl(applyButton: Locator): Promise<string | undefined> {
+    const tagName = await applyButton.evaluate((el) => el.tagName.toLowerCase()).catch(() => "");
+    if (tagName === "a") {
+      const href = await applyButton.getAttribute("href").catch(() => null);
+      if (href && !href.startsWith("javascript:")) {
+        return href;
+      }
+    }
+    return undefined;
   }
 
   public async getJobDescription(jobCard: Locator): Promise<string> {
@@ -176,6 +220,19 @@ export class Scraper {
     ];
 
     for (const selector of descriptionSelectors) {
+      // Try specific AG Grid title column first if it's an ag-row
+      let titleElement = jobCard.locator('[col-id="title"] a, [col-id="jobTitle"] a').first();
+      if (await titleElement.count() === 0) {
+        titleElement = jobCard.locator('a[href*="job"], a[href*="career"], .title a, h2 a, h3 a').first();
+      }
+
+      // If still no link, look for ANY link in the card
+      if (await titleElement.count() === 0) {
+        titleElement = jobCard.locator("a").first();
+      }
+
+      const url = await titleElement.getAttribute("href").catch(() => null);
+      const title = (await titleElement.textContent())?.trim() || "Unknown Position";
       const locator = jobCard.locator(selector).first();
       if (await locator.count()) {
         const text = (await locator.textContent())?.trim();
@@ -243,10 +300,57 @@ export class Scraper {
   }
 
   public async findApplyButton(scope: Locator): Promise<Locator | null> {
+    const applyPatterns = [
+      "apply",
+      "apply now",
+      "quick apply",
+      "easy apply",
+      "submit application",
+      "apply manually",
+      "fill manually",
+      "enter manually",
+      "start application"
+    ];
+
+    // Priority 1: Clear specific text/role matches from selectors
     for (const selector of APPLY_BUTTON_SELECTORS) {
       const locator = scope.locator(selector).first();
-      if (await locator.count()) {
-        return locator;
+      try {
+        if (await locator.count() > 0 && await locator.isVisible()) {
+          return locator;
+        }
+      } catch {
+        continue;
+      }
+    }
+
+    // Priority 2: Generic text-based fallback across all clickable elements
+    const candidates = scope.locator(
+      "button, a, [role='button'], input[type='submit'], input[type='button']"
+    );
+    const count = await candidates.count().catch(() => 0);
+
+    for (let index = 0; index < count; index += 1) {
+      const candidate = candidates.nth(index);
+      try {
+        if (!(await candidate.isVisible())) {
+          continue;
+        }
+
+        const text = (
+          (await candidate.textContent()) ||
+          (await candidate.getAttribute("value")) ||
+          (await candidate.getAttribute("aria-label")) ||
+          ""
+        )
+          .toLowerCase()
+          .trim();
+
+        if (applyPatterns.some((pattern) => text.includes(pattern))) {
+          return candidate;
+        }
+      } catch {
+        continue;
       }
     }
 
@@ -268,9 +372,9 @@ export class Scraper {
 
       const text = normalizeText(
         (await button.textContent()) ||
-          (await button.getAttribute("value")) ||
-          (await button.getAttribute("aria-label")) ||
-          ""
+        (await button.getAttribute("value")) ||
+        (await button.getAttribute("aria-label")) ||
+        ""
       );
 
       if (normalizedLabels.some((label) => text.includes(label))) {
@@ -331,6 +435,15 @@ export class Scraper {
     }
 
     return values;
+  }
+
+  public async hasApplicationFields(scope: Locator): Promise<boolean> {
+    try {
+      const fields = await this.getFormFields(scope);
+      return fields.length >= 2;
+    } catch {
+      return false;
+    }
   }
 }
 
