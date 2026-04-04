@@ -15,7 +15,7 @@ export class GeminiProvider implements LLMProvider {
     const result = await model.generateContent(prompt);
     const answer = result.response.text().trim();
     if (!answer) {
-      throw new Error("Gemini returned an empty response.");
+      throw new Error("The language model returned an empty response.");
     }
 
     return answer;

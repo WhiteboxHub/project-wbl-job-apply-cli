@@ -2,6 +2,7 @@
 import chalk from "chalk";
 import { Command } from "commander";
 import {
+  registerAgentApplyCommand,
   registerApplyCommand,
   registerConfigureCommand,
   registerInstallCommand,
@@ -29,6 +30,7 @@ registerInstallCommand(program, preflightLogger);
 registerConfigureCommand(program, preflightLogger);
 registerTestCommand(program, preflightLogger);
 registerApplyCommand(program, preflightLogger);
+registerAgentApplyCommand(program, preflightLogger);
 registerUninstallCommand(program, preflightLogger);
 
 registerGlobalErrorBoundary();

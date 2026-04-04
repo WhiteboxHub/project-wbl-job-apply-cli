@@ -1,6 +1,7 @@
 import type { BrowserContext, Locator, Page } from "playwright";
+import inquirer from "inquirer";
 import type { AnalyticsClient } from "../api/analyticsClient";
-import type { CandidateAssets, JobCliConfig, QAPair } from "../config/types";
+import type { CandidateAssets, JobCliConfig, QAPair, StuckHandling } from "../config/types";
 import { ContextBuilder } from "../llm/contextBuilder";
 import type { LLMProvider } from "../llm/interface";
 import type { Logger } from "../utils/logger";
@@ -107,7 +108,8 @@ export async function applyToJob(
       context.config.qaPairs,
       context.llmProvider,
       logger,
-      jobDescription
+      jobDescription,
+      context.config.automation.stuckHandling
     );
 
     logger.success(`Successfully applied to: ${jobTitle}`);
@@ -349,82 +351,103 @@ async function openApplicationForm(applyButton: Locator, page: Page): Promise<vo
   await page.waitForTimeout(2500);
 }
 
+function canPromptStuck(stuckHandling: StuckHandling): boolean {
+  return stuckHandling === "interactive" && Boolean(process.stdin.isTTY);
+}
+
 async function fillApplicationForm(
   page: Page,
   candidate: CandidateAssets,
   qaPairs: QAPair[],
   llmProvider: LLMProvider,
   logger: Logger,
-  jobDescription: string
+  jobDescription: string,
+  stuckHandling: StuckHandling
 ): Promise<void> {
   const scraper = new Scraper(page);
-  const visitedFingerprints = new Set<string>();
+  const maxAttempts = canPromptStuck(stuckHandling) ? 2 : 1;
 
-  for (let step = 0; step < 10; step += 1) {
-    const root = await scraper.getActiveFormRoot();
-    const fields = await scraper.getFormFields(root);
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const visitedFingerprints = new Set<string>();
 
-    if (fields.length === 0) {
-      logger.verbose("No fields detected in the current view.");
+    for (let step = 0; step < 10; step += 1) {
+      const root = await scraper.getActiveFormRoot();
+      const fields = await scraper.getFormFields(root);
+
+      if (fields.length === 0) {
+        logger.verbose("No fields detected in the current view.");
+      }
+
+      const fingerprint = fields.map((field) => `${field.name}:${field.normalizedLabel}`).join("|");
+
+      if (fields.length > 0 && !visitedFingerprints.has(fingerprint)) {
+        await uploadResumeFiles(fields, candidate.resumePdfPath);
+        await fillVisibleFields(
+          page,
+          fields,
+          candidate,
+          qaPairs,
+          llmProvider,
+          logger,
+          jobDescription,
+          stuckHandling
+        );
+        visitedFingerprints.add(fingerprint);
+
+        await page.waitForTimeout(1000);
+      }
+
+      const submitButton = await scraper.findNavigationButton(root, [
+        "submit",
+        "apply",
+        "finish",
+        "complete",
+        "send"
+      ]);
+      if (submitButton) {
+        await runTask("Submitting application", async () => {
+          await waitHumanPause(page, 500, 1000);
+          await Promise.all([
+            page.waitForLoadState("networkidle", { timeout: 30000 }).catch(() => undefined),
+            submitButton.click()
+          ]);
+        }, "Application submitted");
+        return;
+      }
+
+      const nextButton = await scraper.findNavigationButton(root, [
+        "next",
+        "continue",
+        "save and continue",
+        "review",
+        "proceed"
+      ]);
+      if (!nextButton) {
+        break;
+      }
+
+      logger.verbose(`Detected multi-step form, advancing to next step (${step + 1}).`);
+      await waitHumanPause(page, 800, 1500);
+      await Promise.all([
+        page.waitForLoadState("networkidle", { timeout: 30000 }).catch(() => undefined),
+        nextButton.click()
+      ]);
+      await page.waitForTimeout(2000);
     }
 
-    const fingerprint = fields.map((field) => `${field.name}:${field.normalizedLabel}`).join("|");
-
-    if (fields.length > 0 && !visitedFingerprints.has(fingerprint)) {
-      await uploadResumeFiles(fields, candidate.resumePdfPath);
-      await fillVisibleFields(
-        page,
-        fields,
-        candidate,
-        qaPairs,
-        llmProvider,
-        logger,
-        jobDescription
-      );
-      visitedFingerprints.add(fingerprint);
-
-      // Short pause for potential dynamic shifts after filling
-      await page.waitForTimeout(1000);
+    if (attempt + 1 < maxAttempts) {
+      logger.warn("Automation has not reached submit yet. Adjust the form in the browser if needed.");
+      await inquirer.prompt([
+        {
+          type: "input",
+          name: "_continue",
+          message: "Press Enter to run another detection pass..."
+        }
+      ]);
     }
-
-    const submitButton = await scraper.findNavigationButton(root, [
-      "submit",
-      "apply",
-      "finish",
-      "complete",
-      "send"
-    ]);
-    if (submitButton) {
-      await runTask("Submitting application", async () => {
-        await waitHumanPause(page, 500, 1000);
-        await Promise.all([
-          page.waitForLoadState("networkidle", { timeout: 30000 }).catch(() => undefined),
-          submitButton.click()
-        ]);
-      }, "Application submitted");
-      return;
-    }
-
-    const nextButton = await scraper.findNavigationButton(root, [
-      "next",
-      "continue",
-      "save and continue",
-      "review",
-      "proceed"
-    ]);
-    if (!nextButton) {
-      break;
-    }
-
-    logger.verbose(`Detected multi-step form, advancing to next step (${step + 1}).`);
-    await waitHumanPause(page, 800, 1500);
-    await Promise.all([
-      page.waitForLoadState("networkidle", { timeout: 30000 }).catch(() => undefined),
-      nextButton.click()
-    ]);
-    await page.waitForTimeout(2000);
   }
 
+  logger.error("[STUCK] Application flow did not reach a submit action within the step limit.");
   throw new Error("Application flow did not reach a submit action within the step limit.");
 }
 
@@ -443,7 +466,8 @@ async function fillVisibleFields(
   qaPairs: QAPair[],
   llmProvider: LLMProvider,
   logger: Logger,
-  jobDescription: string
+  jobDescription: string,
+  stuckHandling: StuckHandling
 ): Promise<void> {
   for (const field of fields) {
     if (field.type === "file") continue;
@@ -457,7 +481,8 @@ async function fillVisibleFields(
       candidate.resumeJson,
       llmProvider,
       logger,
-      jobDescription
+      jobDescription,
+      stuckHandling
     );
     if (!answer) continue;
 
@@ -507,7 +532,8 @@ async function resolveAnswer(
   resumeJson: Record<string, unknown>,
   llmProvider: LLMProvider,
   logger: Logger,
-  jobDescription: string
+  jobDescription: string,
+  stuckHandling: StuckHandling
 ): Promise<string> {
   const question = field.label || field.name;
   const contextBuilder = new ContextBuilder(resumeJson, qaPairs);
@@ -520,8 +546,29 @@ async function resolveAnswer(
     : builtContext.prompt;
 
   return await runTask("Generating AI answer", async () => {
-    const answer = await llmProvider.generateAnswer(prompt);
-    return validateNoHallucinatedSkills(question, answer, resumeJson, logger);
+    try {
+      const answer = await llmProvider.generateAnswer(prompt);
+      return validateNoHallucinatedSkills(question, answer, resumeJson, logger);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (canPromptStuck(stuckHandling)) {
+        logger.warn(`Could not generate an answer automatically (${msg})`);
+        const { manualAnswer } = await inquirer.prompt<{ manualAnswer: string }>([
+          {
+            type: "input",
+            name: "manualAnswer",
+            message: `Your answer for: "${question}" (leave blank to skip this field):`
+          }
+        ]);
+        const trimmed = manualAnswer?.trim() ?? "";
+        if (!trimmed) {
+          return "";
+        }
+        return validateNoHallucinatedSkills(question, trimmed, resumeJson, logger);
+      }
+      logger.error(`[STUCK] Language model error for field "${question}": ${msg}`);
+      throw error;
+    }
   }, "AI answer generated");
 }
 

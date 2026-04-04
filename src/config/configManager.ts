@@ -3,6 +3,7 @@ import path from "node:path";
 import { CliError } from "../utils/errors";
 import { exists } from "../utils/fs";
 import { getConfigDir, getConfigPath } from "../utils/platform";
+import { DEFAULT_LLM_CONFIG, normalizeLlmConfig } from "./llmConfigNormalize";
 import type { CandidateAssets, JobCliConfig } from "./types";
 
 export const DEFAULT_CONFIG: JobCliConfig = {
@@ -10,11 +11,7 @@ export const DEFAULT_CONFIG: JobCliConfig = {
   resumePdfPath: "",
   resumeJsonPath: "",
   qaPairs: [],
-  llm: {
-    provider: "openai",
-    openaiModel: "gpt-5-mini",
-    geminiModel: "gemini-1.5-flash"
-  },
+  llm: { ...DEFAULT_LLM_CONFIG },
   analytics: {
     baseUrl: "",
     userId: "",
@@ -23,7 +20,8 @@ export const DEFAULT_CONFIG: JobCliConfig = {
   automation: {
     headless: true,
     debug: false,
-    maxJobs: 10
+    maxJobs: 10,
+    stuckHandling: "interactive"
   }
 };
 
@@ -85,10 +83,10 @@ export class ConfigManager {
     const merged: JobCliConfig = {
       ...DEFAULT_CONFIG,
       ...config,
-      llm: {
+      llm: normalizeLlmConfig({
         ...DEFAULT_CONFIG.llm,
         ...config.llm
-      },
+      }),
       analytics: {
         ...DEFAULT_CONFIG.analytics,
         ...config.analytics

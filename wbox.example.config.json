@@ -13,9 +13,9 @@
     }
   ],
   "llm": {
-    "provider": "openai",
-    "openaiModel": "gpt-5-mini",
-    "geminiModel": "gemini-1.5-flash"
+    "backend": "openai-compatible",
+    "model": "gpt-4o-mini",
+    "apiBaseUrl": ""
   },
   "analytics": {
     "baseUrl": "https://api.example.com",
@@ -25,6 +25,7 @@
   "automation": {
     "headless": true,
     "debug": false,
-    "maxJobs": 10
+    "maxJobs": 10,
+    "stuckHandling": "interactive"
   }
 }
