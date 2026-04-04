@@ -3,15 +3,20 @@ import path from "node:path";
 import type { Command } from "commander";
 import { ConfigManager, DEFAULT_CONFIG } from "../config/configManager";
 import { SecretsManager } from "../config/secrets";
-import type { JobCliConfig, QAPair, SecretsConfig } from "../config/types";
+import type { JobCliConfig, LLMBackend, QAPair, SecretsConfig } from "../config/types";
 import { validateConfig } from "../config/validateConfig";
 import { exists } from "../utils/fs";
+import {
+  resolveLlmRoutingFromKey,
+  resolveLlmRoutingWithProbe
+} from "../utils/inferLlmSetup";
+import { getResolvedLlmApiKey } from "../utils/llmApiKey";
 import type { Logger } from "../utils/logger";
 
 export function registerConfigureCommand(program: Command, logger: Logger): void {
   program
     .command("configure")
-    .description("Interactively configure credentials, resume data, and provider settings.")
+    .description("Interactively configure credentials, resume data, and language model settings.")
     .action(async () => {
       await runConfigureCommand(logger);
     });
@@ -64,42 +69,55 @@ async function runConfigureCommand(logger: Logger): Promise<void> {
 
   const qaPairs = await collectQaPairs(currentConfig.qaPairs);
 
-  const llmAnswers = await inquirer.prompt([
-    {
-      type: "list",
-      name: "provider",
-      message: "Preferred LLM provider:",
-      default: currentConfig.llm.provider,
-      choices: [
-        { name: "OpenAI", value: "openai" },
-        { name: "Gemini", value: "gemini" }
-      ]
-    },
-    {
-      type: "input",
-      name: "openaiModel",
-      message: "OpenAI model:",
-      default: currentConfig.llm.openaiModel
-    },
-    {
-      type: "input",
-      name: "geminiModel",
-      message: "Gemini model:",
-      default: currentConfig.llm.geminiModel
-    },
+  const { llmApiKey } = await inquirer.prompt([
     {
       type: "password",
-      name: "openaiApiKey",
-      message: "OpenAI API key:",
-      mask: "*"
-    },
-    {
-      type: "password",
-      name: "geminiApiKey",
-      message: "Gemini API key:",
+      name: "llmApiKey",
+      message: "API key (leave blank to keep the current key):",
       mask: "*"
     }
   ]);
+
+  const trimmedLlmKey = llmApiKey?.trim() ?? "";
+
+  const existingSecrets = await secretsManager.loadSecrets();
+  const resolvedKey = trimmedLlmKey || getResolvedLlmApiKey(existingSecrets) || "";
+
+  let backend: LLMBackend;
+  let apiBaseUrl: string;
+
+  if (trimmedLlmKey) {
+    const prelim = resolveLlmRoutingFromKey(trimmedLlmKey, "");
+    const willProbeSkHosts =
+      prelim.backend === "openai-compatible" &&
+      !prelim.apiBaseUrl &&
+      /^sk-/i.test(trimmedLlmKey.trim());
+    if (willProbeSkHosts) {
+      logger.info("Checking your API key against common OpenAI-compatible providers…");
+    }
+    const routing = await resolveLlmRoutingWithProbe(trimmedLlmKey, "");
+    backend = routing.backend;
+    apiBaseUrl = routing.apiBaseUrl;
+    if (willProbeSkHosts && routing.apiBaseUrl) {
+      logger.info(`Matched host for your key: ${routing.apiBaseUrl}`);
+    } else if (willProbeSkHosts && !routing.apiBaseUrl) {
+      logger.info("Using the default OpenAI-compatible API host.");
+    }
+  } else {
+    backend = currentConfig.llm.backend;
+    apiBaseUrl = currentConfig.llm.apiBaseUrl;
+  }
+
+  const { llmModel } = await inquirer.prompt([
+    {
+      type: "input",
+      name: "llmModel",
+      message: "Model name:",
+      default: currentConfig.llm.model
+    }
+  ]);
+
+  const model = llmModel.trim() || DEFAULT_CONFIG.llm.model;
 
   const analyticsToggle = await inquirer.prompt([
     {
@@ -157,6 +175,16 @@ async function runConfigureCommand(logger: Logger): Promise<void> {
       default: currentConfig.automation.maxJobs,
       validate: (value: number) =>
         Number.isInteger(value) && value > 0 ? true : "Enter a positive integer."
+    },
+    {
+      type: "list",
+      name: "stuckHandling",
+      message: "If automation gets stuck or the model fails on a field:",
+      default: currentConfig.automation.stuckHandling,
+      choices: [
+        { name: "Pause and ask me in this terminal", value: "interactive" },
+        { name: "Stop with a [STUCK] message (no questions)", value: "flag" }
+      ]
     }
   ]);
 
@@ -166,9 +194,9 @@ async function runConfigureCommand(logger: Logger): Promise<void> {
     resumeJsonPath: resume.resumeJsonPath,
     qaPairs,
     llm: {
-      provider: llmAnswers.provider,
-      openaiModel: llmAnswers.openaiModel.trim() || DEFAULT_CONFIG.llm.openaiModel,
-      geminiModel: llmAnswers.geminiModel.trim() || DEFAULT_CONFIG.llm.geminiModel
+      backend,
+      model,
+      apiBaseUrl
     },
     analytics: {
       enabled: Boolean(analyticsToggle.enabled),
@@ -178,14 +206,14 @@ async function runConfigureCommand(logger: Logger): Promise<void> {
     automation: {
       headless: Boolean(automationAnswers.headless),
       debug: Boolean(automationAnswers.debug),
-      maxJobs: automationAnswers.maxJobs
+      maxJobs: automationAnswers.maxJobs,
+      stuckHandling: automationAnswers.stuckHandling
     }
   };
 
   const secrets: SecretsConfig = {
     password: credentials.password,
-    openaiApiKey: llmAnswers.openaiApiKey?.trim() || undefined,
-    geminiApiKey: llmAnswers.geminiApiKey?.trim() || undefined,
+    llmApiKey: resolvedKey || undefined,
     analyticsApiToken: analyticsToggle.enabled
       ? analyticsAnswers.analyticsApiToken?.trim() || undefined
       : undefined
@@ -200,12 +228,10 @@ async function runConfigureCommand(logger: Logger): Promise<void> {
   await configManager.saveConfig(config);
   await secretsManager.setSecret("password", credentials.password);
 
-  if (secrets.openaiApiKey) {
-    await secretsManager.setSecret("openaiApiKey", secrets.openaiApiKey);
-  }
-
-  if (secrets.geminiApiKey) {
-    await secretsManager.setSecret("geminiApiKey", secrets.geminiApiKey);
+  if (trimmedLlmKey) {
+    await secretsManager.setSecret("llmApiKey", trimmedLlmKey);
+    await secretsManager.deleteSecret("openaiApiKey");
+    await secretsManager.deleteSecret("geminiApiKey");
   }
 
   if (secrets.analyticsApiToken) {

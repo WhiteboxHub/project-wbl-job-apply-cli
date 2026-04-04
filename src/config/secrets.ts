@@ -130,15 +130,18 @@ export class SecretsManager {
   }
 
   public async loadSecrets(): Promise<SecretsConfig> {
-    const [password, openaiApiKey, geminiApiKey, analyticsApiToken] = await Promise.all([
-      this.getSecret("password"),
-      this.getSecret("openaiApiKey"),
-      this.getSecret("geminiApiKey"),
-      this.getSecret("analyticsApiToken")
-    ]);
+    const [password, llmApiKey, openaiApiKey, geminiApiKey, analyticsApiToken] =
+      await Promise.all([
+        this.getSecret("password"),
+        this.getSecret("llmApiKey"),
+        this.getSecret("openaiApiKey"),
+        this.getSecret("geminiApiKey"),
+        this.getSecret("analyticsApiToken")
+      ]);
 
     return {
       password: password ?? undefined,
+      llmApiKey: llmApiKey ?? undefined,
       openaiApiKey: openaiApiKey ?? undefined,
       geminiApiKey: geminiApiKey ?? undefined,
       analyticsApiToken: analyticsApiToken ?? undefined
@@ -148,6 +151,7 @@ export class SecretsManager {
   public async clearAllSecrets(): Promise<void> {
     await Promise.all([
       this.deleteSecret("password"),
+      this.deleteSecret("llmApiKey"),
       this.deleteSecret("openaiApiKey"),
       this.deleteSecret("geminiApiKey"),
       this.deleteSecret("analyticsApiToken")

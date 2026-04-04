@@ -13,7 +13,7 @@ import { runTask } from "../utils/spinner";
 export function registerTestCommand(program: Command, logger: Logger): void {
   program
     .command("test")
-    .description("Verify login, dashboard, LLM connectivity, and a dry-run application.")
+    .description("Verify login, dashboard, language model connectivity, and a dry-run application.")
     .action(async () => {
       await runTestCommand(logger);
     });
@@ -45,10 +45,10 @@ async function runTestCommand(logger: Logger): Promise<void> {
       await openDashboard(session.page);
     }, "Dashboard loaded successfully");
 
-    const llmResult = await runTask("Checking LLM provider", async () => {
-      return llmProvider.generateAnswer("Reply with: LLM connection successful.");
-    }, "LLM provider responded");
-    logger.success(`LLM test succeeded: ${llmResult}`);
+    const llmResult = await runTask("Checking language model", async () => {
+      return llmProvider.generateAnswer("Reply with: connection successful.");
+    }, "Language model responded");
+    logger.success(`Language model test succeeded: ${llmResult}`);
 
     const dryRun = await runTask("Opening a dry-run application", async () => {
       return dryRunFirstJob({

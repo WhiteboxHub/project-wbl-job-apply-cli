@@ -1,5 +1,8 @@
 const SECRET_PATTERNS = [
+  /\b(sk-ant-[a-zA-Z0-9-_]+)\b/g,
   /\b(sk-[a-zA-Z0-9-_]+)\b/g,
+  /\b(gsk_[a-zA-Z0-9-_]+)\b/g,
+  /\b(xai-[a-zA-Z0-9-_]+)\b/g,
   /\b(AIza[0-9A-Za-z\-_]+)\b/g,
   /\b([A-Za-z0-9_\-]{20,})\b/g
 ];

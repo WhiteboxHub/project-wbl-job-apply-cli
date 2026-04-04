@@ -1,4 +1,4 @@
-export type LLMProviderType = "openai" | "gemini";
+export type LLMBackend = "gemini" | "anthropic" | "openai-compatible";
 
 export interface QAPair {
   question: string;
@@ -6,9 +6,10 @@ export interface QAPair {
 }
 
 export interface LLMConfig {
-  provider: LLMProviderType;
-  openaiModel: string;
-  geminiModel: string;
+  backend: LLMBackend;
+  model: string;
+  /** Base URL for Chat Completions (openai-compatible). Empty uses the client default host. */
+  apiBaseUrl: string;
 }
 
 export interface AnalyticsConfig {
@@ -17,10 +18,17 @@ export interface AnalyticsConfig {
   enabled: boolean;
 }
 
+export type StuckHandling = "interactive" | "flag";
+
 export interface AutomationConfig {
   headless: boolean;
   debug: boolean;
   maxJobs: number;
+  /**
+   * interactive: prompt in the terminal when the model fails or the form cannot reach submit (TTY only).
+   * flag: log [STUCK] and fail the current application with no prompts.
+   */
+  stuckHandling: StuckHandling;
 }
 
 export interface JobCliConfig {
@@ -35,7 +43,10 @@ export interface JobCliConfig {
 
 export interface SecretsConfig {
   password?: string;
+  llmApiKey?: string;
+  /** @deprecated use llmApiKey */
   openaiApiKey?: string;
+  /** @deprecated use llmApiKey */
   geminiApiKey?: string;
   analyticsApiToken?: string;
 }

@@ -2,6 +2,7 @@ import fs from "node:fs/promises";
 import { exists } from "../utils/fs";
 import { CliError } from "../utils/errors";
 import type { JobCliConfig, SecretsConfig } from "./types";
+import { getResolvedLlmApiKey } from "../utils/llmApiKey";
 
 export interface ValidationOptions {
   requireCredentials?: boolean;
@@ -48,13 +49,7 @@ export async function validateConfig(
     }
   }
 
-  if (options.requireProviderKey) {
-    if (config.llm.provider === "openai" && !secrets.openaiApiKey?.trim()) {
-      throw new CliError("OpenAI is selected, but the OpenAI API key is missing.");
-    }
-
-    if (config.llm.provider === "gemini" && !secrets.geminiApiKey?.trim()) {
-      throw new CliError("Gemini is selected, but the Gemini API key is missing.");
-    }
+  if (options.requireProviderKey && !getResolvedLlmApiKey(secrets)?.trim()) {
+    throw new CliError("No API key is saved for the current language model setup.");
   }
 }
