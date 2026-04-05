@@ -46,6 +46,7 @@ async function runApplyCommand(logger: Logger): Promise<void> {
           browserContext: session.context,
           discoveryPage: session.page,
           config,
+          secrets,
           candidate,
           llmProvider,
           analyticsClient,

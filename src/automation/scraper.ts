@@ -1,4 +1,4 @@
-import type { Locator, Page } from "playwright";
+import type { Locator, Page, Frame } from "playwright";
 
 export interface JobCardSnapshot {
   locator: Locator;
@@ -56,7 +56,9 @@ const FORM_ROOT_SELECTORS = [
   ".modal-dialog",
   "form",
   ".application-form",
-  ".job-application"
+  ".job-application",
+  ".ashby-job-body",
+  "#job-application-form"
 ];
 
 const FIELD_SELECTORS = [
@@ -70,7 +72,8 @@ const FIELD_SELECTORS = [
   "input:not([type])",
   "input[type='file']",
   "input[type='radio']",
-  "input[type='checkbox']"
+  "input[type='checkbox']",
+  "button"
 ].join(", ");
 
 export class Scraper {
@@ -122,13 +125,27 @@ export class Scraper {
   }
 
   public async getActiveFormRoot(): Promise<Locator> {
-    for (const selector of FORM_ROOT_SELECTORS) {
-      const roots = this.page.locator(selector);
-      const count = await roots.count();
-      for (let index = 0; index < count; index += 1) {
-        const root = roots.nth(index);
-        if (await root.isVisible().catch(() => false)) {
-          return root;
+    const frames = await this.getSortedFrames();
+
+    for (const frame of frames) {
+      for (const selector of FORM_ROOT_SELECTORS) {
+        try {
+          const roots = frame.locator(selector);
+          const count = await roots.count().catch(() => 0);
+          for (let index = 0; index < count; index += 1) {
+            const root = roots.nth(index);
+            if (await root.isVisible().catch(() => false)) {
+              // Ensure it's not a newsletter/signup container
+              const text = (await root.textContent().catch(() => ""))?.toLowerCase() || "";
+              const noise = ["newsletter", "updates", "job alert", "sign up for", "stay in touch", "marketing"];
+              if (noise.some(p => text.includes(p)) && !text.includes("application") && !text.includes("apply")) {
+                continue;
+              }
+              return root;
+            }
+          }
+        } catch {
+          continue;
         }
       }
     }
@@ -137,36 +154,99 @@ export class Scraper {
   }
 
   public async getFormFields(root?: Locator): Promise<FieldSnapshot[]> {
-    const scope = root ?? (await this.getActiveFormRoot());
-    const fields = scope.locator(FIELD_SELECTORS);
-    const count = await fields.count();
     const snapshots: FieldSnapshot[] = [];
+    const visitedParents = new Set<string>();
 
-    for (let index = 0; index < count; index += 1) {
-      const locator = fields.nth(index);
-      if (!(await locator.isVisible().catch(() => false))) {
-        continue;
+    const frames = await this.getSortedFrames();
+
+    for (const frame of frames) {
+      try {
+        const frameScope = frame.locator("body");
+        const fields = frameScope.locator(FIELD_SELECTORS);
+        const count = await fields.count();
+
+        for (let index = 0; index < count; index += 1) {
+          const locator = fields.nth(index);
+          if (!(await locator.isVisible().catch(() => false))) {
+            continue;
+          }
+
+          // RECURSIVE NOISE FILTER: Check up to 5 levels of parents for marketing/newsletter text
+          const isNoise = await locator.evaluate((el: HTMLElement) => {
+            let current: HTMLElement | null = el.parentElement;
+            const noise = ["newsletter", "job alert", "sign up for", "email updates", "marketing", "subscribe to", "stay in touch"];
+            for (let i = 0; i < 5 && current; i++) {
+              const text = current.textContent?.toLowerCase() || "";
+              if (noise.some(p => text.includes(p)) && !text.includes("application") && !text.includes("apply")) return true;
+              current = current.parentElement;
+            }
+            return false;
+          }).catch(() => false);
+
+          if (isNoise) continue;
+
+          const tagName = await locator.evaluate((element: HTMLElement) => element.tagName.toLowerCase());
+          const type = (await locator.getAttribute("type"))?.toLowerCase() ?? "";
+
+          // 1. Grouping: Detect "Yes/No" button groups
+          if (tagName === "button" || type === "button") {
+            const btnText = (await locator.textContent().catch(() => ""))?.toLowerCase().trim() || "";
+
+            // Skip obvious navigation
+            const navTexts = ["submit", "next", "continue", "apply", "cancel", "back", "save", "finish", "complete", "search"];
+            if (navTexts.some(t => btnText.includes(t)) && !btnText.includes("yes") && !btnText.includes("no")) {
+              continue;
+            }
+
+            if (btnText === "yes" || btnText === "no") {
+              const parent = locator.locator("xpath=..").first();
+              const parentId = await parent.evaluate(el => {
+                if (!el.id) el.id = "gen-" + Math.random().toString(36).substr(2, 9);
+                return el.id;
+              }).catch(() => null);
+
+              if (parentId && visitedParents.has(parentId)) continue;
+              if (parentId) visitedParents.add(parentId);
+
+              const label = await this.extractAccurateLabel(locator);
+              snapshots.push({
+                locator: parent,
+                tagName: "button-group",
+                type: "binary",
+                name: parentId || "binary-group",
+                label,
+                normalizedLabel: normalizeText(label),
+                options: ["Yes", "No"]
+              });
+              continue;
+            }
+          }
+
+          // 2. Standard field handling
+          const name =
+            (await locator.getAttribute("name")) ??
+            (await locator.getAttribute("id")) ??
+            (await locator.getAttribute("data-field-name")) ??
+            "";
+          const label = await this.extractAccurateLabel(locator);
+          const options = tagName === "select" ? await this.getSelectOptions(locator) : [];
+
+          snapshots.push({
+            locator,
+            tagName,
+            type,
+            name,
+            label,
+            normalizedLabel: normalizeText(label || name),
+            options
+          });
+        }
+
+        // If we found significant fields in this frame, we might have found the form
+        if (snapshots.length > 2) break;
+      } catch (err) {
+        // Continue to next frame on error
       }
-
-      const tagName = await locator.evaluate((element) => element.tagName.toLowerCase());
-      const type = (await locator.getAttribute("type"))?.toLowerCase() ?? "";
-      const name =
-        (await locator.getAttribute("name")) ??
-        (await locator.getAttribute("id")) ??
-        (await locator.getAttribute("data-field-name")) ??
-        "";
-      const label = await this.extractAccurateLabel(locator);
-      const options = tagName === "select" ? await this.getSelectOptions(locator) : [];
-
-      snapshots.push({
-        locator,
-        tagName,
-        type,
-        name,
-        label,
-        normalizedLabel: normalizeText(label || name),
-        options
-      });
     }
 
     return snapshots;
@@ -300,6 +380,37 @@ export class Scraper {
   }
 
   public async findApplyButton(scope: Locator): Promise<Locator | null> {
+    const frames = await this.getSortedFrames();
+
+    for (const frame of frames) {
+      const frameScope = frame.locator("body");
+      const button = await this.findApplyButtonInScope(frameScope);
+      if (button) return button;
+    }
+    return null;
+  }
+
+  private async getSortedFrames(): Promise<Frame[]> {
+    const frames = this.page.frames();
+    const scored = await Promise.all(frames.map(async (f) => {
+      let score = 0;
+      const url = f.url().toLowerCase();
+      const title = (await f.title().catch(() => "")).toLowerCase();
+
+      // High priority for known ATS domains
+      if (url.includes("ashby") || url.includes("greenhouse") || url.includes("lever") || url.includes("workday") || url.includes("apply")) score += 20;
+      if (title.includes("apply") || title.includes("application")) score += 10;
+
+      // Main frame is usually a wrapper, give it lower priority than targeted iframes
+      if (f === this.page.mainFrame()) score -= 5;
+
+      return { frame: f, score };
+    }));
+
+    return scored.sort((a, b) => b.score - a.score).map(s => s.frame);
+  }
+
+  private async findApplyButtonInScope(scope: Locator): Promise<Locator | null> {
     const applyPatterns = [
       "apply",
       "apply now",
@@ -329,22 +440,26 @@ export class Scraper {
       "button, a, [role='button'], input[type='submit'], input[type='button']"
     );
     const count = await candidates.count().catch(() => 0);
+    const negativePatterns = ["alert", "notify", "subscribe", "newsletter", "sign up", "get job updates"];
 
     for (let index = 0; index < count; index += 1) {
       const candidate = candidates.nth(index);
       try {
-        if (!(await candidate.isVisible())) {
+        if (!(await candidate.isVisible().catch(() => false))) {
           continue;
         }
 
         const text = (
-          (await candidate.textContent()) ||
-          (await candidate.getAttribute("value")) ||
-          (await candidate.getAttribute("aria-label")) ||
+          (await candidate.textContent().catch(() => "")) ||
+          (await candidate.getAttribute("value").catch(() => "")) ||
+          (await candidate.getAttribute("aria-label").catch(() => "")) ||
           ""
-        )
-          .toLowerCase()
-          .trim();
+        ).toLowerCase();
+
+        // 1. Skip if text matches negative patterns (Job Alerts, Newsletters)
+        if (negativePatterns.some(p => text.includes(p))) {
+          continue;
+        }
 
         if (applyPatterns.some((pattern) => text.includes(pattern))) {
           return candidate;
@@ -437,13 +552,75 @@ export class Scraper {
     return values;
   }
 
-  public async hasApplicationFields(scope: Locator): Promise<boolean> {
-    try {
-      const fields = await this.getFormFields(scope);
-      return fields.length >= 2;
-    } catch {
-      return false;
+  public async hasApplicationFields(): Promise<boolean> {
+    const fields = await this.getFormFields();
+
+    // 1. Basic count check
+    if (fields.length < 2) return false;
+
+    let hasHighSignalField = false;
+    let hasSearchSignal = false;
+    let hasLoginSignal = false;
+
+    for (const field of fields) {
+      const label = (field.label || field.name || "").toLowerCase();
+
+      // Check for high-signal application fields
+      if (label.includes("resume") || label.includes("cv") ||
+        label.includes("first name") || label.includes("last name") ||
+        (label.includes("email") && fields.length > 3)) {
+        hasHighSignalField = true;
+      }
+
+      // Check for search-only signals
+      if (label.includes("keyword") || label.includes("search") ||
+        label.includes("location") || label.includes("postal code") ||
+        label.includes("zip code")) {
+        hasSearchSignal = true;
+      }
+
+      // Check for login signals (password fields are the ultimate reveal)
+      if (field.type === "password" || label.includes("password") || label.includes("sign up") || label.includes("join linkedin")) {
+        hasLoginSignal = true;
+      }
     }
+
+    // Only consider it a direct application form if it has at least one high-signal field
+    // and DOES NOT look like a search form or a login wall.
+    return hasHighSignalField && !hasSearchSignal && !hasLoginSignal;
+  }
+
+  public async findApplicationTab(): Promise<Locator | null> {
+    const tabSelectors = [
+      'button:has-text("Application")',
+      'span:has-text("Application")',
+      'a:has-text("Application")',
+      'div:has-text("Application")',
+      'li:has-text("Application")',
+      'button:has-text("Apply")',
+      'span:has-text("Apply")',
+      '[role="tab"]:has-text("Application")',
+      '[role="tab"]:has-text("Apply")',
+      '.tab:has-text("Application")',
+      '.tab:has-text("Apply")'
+    ];
+
+    for (const selector of tabSelectors) {
+      const tab = this.page.locator(selector).first();
+      try {
+        if (await tab.isVisible()) {
+          const isActive = await tab.evaluate((node) => {
+            return node.getAttribute('aria-selected') === 'true' ||
+              node.classList.contains('active') ||
+              node.classList.contains('selected') ||
+              node.getAttribute('data-active') === 'true';
+          }).catch(() => false);
+
+          if (!isActive) return tab;
+        }
+      } catch { }
+    }
+    return null;
   }
 }
 

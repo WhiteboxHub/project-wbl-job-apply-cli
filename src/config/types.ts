@@ -38,6 +38,8 @@ export interface SecretsConfig {
   openaiApiKey?: string;
   geminiApiKey?: string;
   analyticsApiToken?: string;
+  linkedInEmail?: string;
+  linkedInPassword?: string;
 }
 
 export interface CandidateAssets {

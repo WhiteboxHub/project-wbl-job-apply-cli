@@ -1,6 +1,6 @@
 import type { BrowserContext, Locator, Page } from "playwright";
 import type { AnalyticsClient } from "../api/analyticsClient";
-import type { CandidateAssets, JobCliConfig, QAPair } from "../config/types";
+import type { CandidateAssets, JobCliConfig, QAPair, SecretsConfig } from "../config/types";
 import { ContextBuilder } from "../llm/contextBuilder";
 import type { LLMProvider } from "../llm/interface";
 import type { Logger } from "../utils/logger";
@@ -17,6 +17,7 @@ export interface JobApplicationResult {
 interface ApplicationContext {
   browserContext: BrowserContext;
   config: JobCliConfig;
+  secrets: SecretsConfig;
   candidate: CandidateAssets;
   llmProvider: LLMProvider;
   analyticsClient: AnalyticsClient;
@@ -38,13 +39,15 @@ const FIELD_MAPPING: Record<string, string[]> = {
   "contact.state": ["state", "province", "region"],
   "contact.zip": ["zip", "postal", "code", "zip code"],
   "identity.gender": ["gender", "sex", "gender identity"],
-  "identity.ethnicity": ["ethnicity", "race", "ethnic", "racial", "race/ethnicity"],
-  "identity.veteranStatus": ["veteran", "military", "protected veteran", "veteran status"],
-  "identity.disabilityStatus": ["disability", "handicap", "voluntary self-identification"],
-  "identity.sponsorshipRequired": ["sponsorship", "sponsor", "visa", "need sponsorship", "require sponsorship"],
-  "identity.authorizedToWork": ["authorized to work", "legally authorized", "work authorization", "eligible to work"],
-  "identity.relocationOpen": ["open to relocation", "willing to relocate", "relocate"],
+  "identity.ethnicity": ["ethnicity", "race", "ethnic", "racial", "race/ethnicity", "identify as"],
+  "identity.veteranStatus": ["veteran", "military", "protected veteran", "veteran status", "armed forces"],
+  "identity.disabilityStatus": ["disability", "handicap", "voluntary self-identification", "physical or mental"],
+  "identity.sponsorshipRequired": ["sponsorship", "sponsor", "visa", "need sponsorship", "require sponsorship", "future sponsorship"],
+  "identity.authorizedToWork": ["authorized to work", "legally authorized", "work authorization", "eligible to work", "right to work"],
+  "identity.relocationOpen": ["open to relocation", "willing to relocate", "relocate", "commute"],
   "availability.startDate": ["start date", "availability", "soonest start", "available to start"],
+  "legal.felony": ["felony", "convicted", "criminal record", "crime"],
+  "legal.backgroundCheck": ["background check", "verify", "consent to search"],
 };
 
 export async function applyToJob(
@@ -60,10 +63,33 @@ export async function applyToJob(
   try {
     logger.info(`Opening job in new tab: ${jobUrl}`);
     if (jobUrl !== "dashboard_click") {
-      await page.goto(jobUrl, {
-        waitUntil: "load",
-        timeout: 60000
-      });
+      let navigated = false;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          await page.bringToFront();
+          await page.goto(jobUrl, {
+            waitUntil: "load",
+            timeout: 45000
+          });
+          navigated = true;
+          break;
+        } catch (err) {
+          logger.warn(`Navigation attempt ${attempt + 1} failed: ${(err as any).message}`);
+          await page.waitForTimeout(2000);
+        }
+      }
+      if (!navigated) throw new Error("Job navigation failed after 2 attempts.");
+    }
+
+    // 1b. LinkedIn specific login/overlay handling
+    if (jobUrl.includes("linkedin.com")) {
+      await handleLinkedInLogin(page, context);
+
+      // Post-auth check: If we're still on a login/join page, try one more time or fail
+      if (page.url().includes("linkedin.com/login") || page.url().includes("linkedin.com/signup")) {
+        context.logger.info("Retrying LinkedIn detection...");
+        await handleLinkedInLogin(page, context);
+      }
     }
 
     // Mandatory stability pause for complex UIs
@@ -73,32 +99,56 @@ export async function applyToJob(
     await dismissOverlays(page, context.logger);
     const scraper = new Scraper(page);
 
-    // 1. Initial human-like pause after navigation
-    await waitHumanPause(page, 1500, 3000);
-
-    // 2. Search for form/fields or apply button immediately
-    let hasDirectForm = await scraper.hasApplicationFields(page.locator("body"));
-    let applyButton = applyButtonLocator || (await scraper.findApplyButton(page.locator("body")));
-
-    // 3. If not found, scroll then search again (as requested by user)
-    if (!hasDirectForm && !applyButton) {
-      logger.info("Apply button or form not found at top of page. Scrolling to search...");
-      await scrollPage(page);
-
-      // Re-search after scrolling
-      hasDirectForm = await scraper.hasApplicationFields(page.locator("body"));
-      applyButton = await scraper.findApplyButton(page.locator("body"));
+    // 1. Check for application tabs early (Ashby/SandboxAQ style)
+    // This ensures we switch to the "Application" view before any field detection
+    const initialTab = await scraper.findApplicationTab();
+    if (initialTab) {
+      logger.info("Application tab detected, switching view...");
+      await initialTab.click({ force: true });
+      await page.waitForTimeout(2000);
     }
 
-    if (hasDirectForm) {
-      logger.info("Direct application form detected.");
-    } else if (applyButton) {
-      logger.info("Found apply button, opening application form.");
+    // 2. Initial human-like pause after navigation
+    await waitHumanPause(page, 1500, 3000);
+
+    // 2. Priority: Find and click "Apply" button with slow scroll
+    let applyButton = applyButtonLocator || (await scrollHumanLikeAndSearch(page, scraper));
+
+    if (applyButton) {
+      context.logger.info("Found apply button, opening application form.");
       await openApplicationForm(applyButton, page);
-      // Wait for any modal/animation
-      await waitHumanPause(page, 1200, 2500);
+
+      // Wait for any network-based form rendering
+      await page.waitForLoadState("networkidle", { timeout: 8000 }).catch(() => undefined);
+      await waitHumanPause(page, 1500, 3000);
     } else {
-      throw new Error("Could not find an 'Apply' button or direct form after searching and scrolling.");
+      // LLM Leadership: Try to find a path forward if stuck
+      const action = await resolveAutonomousLeadershipAction(page, context, jobDescription);
+      if (action.startsWith("CLICK_BUTTON:")) {
+        const btnName = action.split(":")[1];
+        let clicked = false;
+        for (const frame of page.frames()) {
+          const btn = frame.locator(`button:has-text("${btnName}"), a:has-text("${btnName}")`).first();
+          if (await btn.isVisible().catch(() => false)) {
+            logger.info(`LLM Leadership: Clicking "${btnName}" to advance.`);
+            await btn.click({ force: true });
+            await page.waitForTimeout(4000);
+            clicked = true;
+            break;
+          }
+        }
+        if (!clicked) logger.warn(`LLM Leadership: Could not find button "${btnName}" in any frame.`);
+      }
+    }
+
+    // 3. Check for direct application form or multi-step progression
+    if (await scraper.hasApplicationFields()) {
+      context.logger.info("Application form detected.");
+    } else {
+      // Final attempt to find fields after leadership action
+      if (!(await scraper.hasApplicationFields())) {
+        throw new Error("Could not find an application form after leadership intervention.");
+      }
     }
 
     await fillApplicationForm(
@@ -332,19 +382,35 @@ async function scrollPage(page: Page, yOffset?: number): Promise<void> {
 }
 
 async function openApplicationForm(applyButton: Locator, page: Page): Promise<void> {
+  const scraper = new Scraper(page);
+
   try {
-    // Try regular click first, with a shorter timeout to detect blockers
+    // 1. Check for application tabs (Ashby/SandboxAQ style)
+    const appTab = await scraper.findApplicationTab();
+    if (appTab) {
+      await appTab.click({ force: true });
+      await page.waitForTimeout(2000);
+    }
+
+    // 2. Try regular click on the primary apply button
     await applyButton.click({ timeout: 10000 });
   } catch (error) {
-    // If blocked or times out, try a forced click (helps with GDPR overlays/transparent divs)
+    // If blocked or times out, try a forced click
     await applyButton.click({ force: true }).catch(() => undefined);
   }
 
-  // Be patient: Wait for new fields or navigation
+  // 3. Be patient: Wait for new fields or navigation
   await Promise.race([
     page.waitForSelector("input, select, textarea, [role='dialog']", { state: "visible", timeout: 15000 }),
     page.waitForLoadState("networkidle", { timeout: 15000 })
   ]).catch(() => undefined);
+
+  // 4. Secondary tab check after click (some modals have their own tabs)
+  const modalTab = await scraper.findApplicationTab();
+  if (modalTab) {
+    await modalTab.click({ force: true }).catch(() => undefined);
+    await page.waitForTimeout(1000);
+  }
 
   await page.waitForTimeout(2500);
 }
@@ -361,8 +427,20 @@ async function fillApplicationForm(
   const visitedFingerprints = new Set<string>();
 
   for (let step = 0; step < 10; step += 1) {
-    const root = await scraper.getActiveFormRoot();
-    const fields = await scraper.getFormFields(root);
+    let fields: FieldSnapshot[] = [];
+    let root: Locator | undefined;
+
+    // Retry loop for field discovery to handle transient DOM updates
+    for (let retry = 0; retry < 3; retry++) {
+      try {
+        root = (await scraper.getActiveFormRoot()) || page.locator("body");
+        fields = await scraper.getFormFields(root);
+        if (fields.length > 0) break;
+      } catch (err) {
+        if (retry === 2) throw err;
+        await page.waitForTimeout(1000);
+      }
+    }
 
     if (fields.length === 0) {
       logger.verbose("No fields detected in the current view.");
@@ -385,27 +463,44 @@ async function fillApplicationForm(
 
       // Short pause for potential dynamic shifts after filling
       await page.waitForTimeout(1000);
+
+      // Re-scan fields to ensure everything stayed stable
+      fields = await scraper.getFormFields(root);
     }
 
-    const submitButton = await scraper.findNavigationButton(root, [
+    const currentRoot = root || page.locator("body");
+    const submitButton = await scraper.findNavigationButton(currentRoot, [
       "submit",
       "apply",
       "finish",
       "complete",
       "send"
     ]);
+
     if (submitButton) {
+      // PRE-SUBMISSION GUARD: Check if any fields remain unfilled
+      const unfilled = fields.filter(f => !visitedFingerprints.has(`${f.name}:${f.normalizedLabel}`));
+      if (unfilled.length > 0) {
+        logger.verbose(`Found ${unfilled.length} unfilled fields before submit, prioritizing them.`);
+        await fillVisibleFields(page, unfilled, candidate, qaPairs, llmProvider, logger, jobDescription);
+        await page.waitForTimeout(1000);
+      }
+
       await runTask("Submitting application", async () => {
         await waitHumanPause(page, 500, 1000);
         await Promise.all([
-          page.waitForLoadState("networkidle", { timeout: 30000 }).catch(() => undefined),
-          submitButton.click()
+          page.waitForNavigation({ waitUntil: "load", timeout: 30000 }).catch(() => undefined),
+          page.waitForSelector("text=thank you, text=submitted, text=success, .success-message", { timeout: 10000 }).catch(() => undefined),
+          submitButton.click({ force: true })
         ]);
-      }, "Application submitted");
+      });
+
+      logger.success("Application submission triggered.");
+      await page.waitForTimeout(3000);
       return;
     }
 
-    const nextButton = await scraper.findNavigationButton(root, [
+    const nextButton = await scraper.findNavigationButton(currentRoot, [
       "next",
       "continue",
       "save and continue",
@@ -418,14 +513,31 @@ async function fillApplicationForm(
 
     logger.verbose(`Detected multi-step form, advancing to next step (${step + 1}).`);
     await waitHumanPause(page, 800, 1500);
+
+    // Explicitly check for submission again before clicking next
+    const finalSubmit = await scraper.findNavigationButton(currentRoot, ["submit", "finish"]);
+    const buttonToClick = finalSubmit || nextButton;
+
     await Promise.all([
-      page.waitForLoadState("networkidle", { timeout: 30000 }).catch(() => undefined),
-      nextButton.click()
+      page.waitForNavigation({ waitUntil: "load", timeout: 30000 }).catch(() => undefined),
+      buttonToClick.click({ force: true })
     ]);
-    await page.waitForTimeout(2000);
+
+    await page.waitForTimeout(3000);
   }
 
-  throw new Error("Application flow did not reach a submit action within the step limit.");
+  // If we reach here, check one last time for success signal
+  const isSuccess = await page.evaluate(() => {
+    const text = document.body?.innerText?.toLowerCase() || "";
+    return text.includes("thank you") ||
+      text.includes("submitted") ||
+      text.includes("success") ||
+      text.includes("application received");
+  }).catch(() => false);
+
+  if (!isSuccess) {
+    throw new Error("Application flow did not reach a clear submit action or success page.");
+  }
 }
 
 async function uploadResumeFiles(fields: FieldSnapshot[], resumePdfPath: string): Promise<void> {
@@ -449,6 +561,10 @@ async function fillVisibleFields(
     if (field.type === "file") continue;
     if (!field.label && !field.name) continue;
 
+    // Safety: Skip any field that looks like a password or login field
+    const fieldId = (field.label || field.name || "").toLowerCase();
+    if (fieldId.includes("password") || fieldId.includes("sign up") || fieldId.includes("join")) continue;
+
     if (await isFilled(field.locator, field.tagName)) continue;
 
     const answer = await resolveAnswer(
@@ -465,6 +581,8 @@ async function fillVisibleFields(
 
     if (field.tagName === "select") {
       await fillSelect(field.locator, answer);
+    } else if (field.type === "binary" || field.tagName === "button-group") {
+      await handleBinaryButtons(field.locator, answer, page);
     } else if (field.type === "radio" || field.type === "checkbox") {
       await handleRadioCheckbox(field.locator, answer, page);
     } else {
@@ -477,12 +595,20 @@ async function fillVisibleFields(
 
 async function handleRadioCheckbox(locator: Locator, answer: string, page: Page): Promise<void> {
   const label = (await locator.evaluate((node) => {
-    return node.parentElement?.textContent || node.textContent || "";
+    const parent = node.parentElement;
+    return parent?.textContent || node.textContent || "";
   })).toLowerCase();
 
   const normalizedAnswer = answer.toLowerCase();
 
-  // Explicitly handle "Privacy", "GDPR", "Terms" for checkboxes
+  // High-priority binary mapping
+  const isPositive = normalizedAnswer.includes("yes") || normalizedAnswer.includes("agree") || normalizedAnswer.includes("accept");
+  const isNegative = normalizedAnswer.includes("no") || normalizedAnswer.includes("disagree") || normalizedAnswer.includes("decline");
+
+  const labelIsPositive = label.includes("yes") || label.includes("agree") || label.includes("accept");
+  const labelIsNegative = label.includes("no") || label.includes("disagree") || label.includes("decline");
+
+  // Explicitly handle "Privacy", "GDPR", "Terms" for checkboxes (always accept)
   const isConsentField = label.includes("privacy") ||
     label.includes("gdpr") ||
     label.includes("terms") ||
@@ -490,12 +616,16 @@ async function handleRadioCheckbox(locator: Locator, answer: string, page: Page)
     label.includes("condition") ||
     label.includes("consent");
 
-  if (
-    isConsentField ||
-    label.includes(normalizedAnswer)
-  ) {
+  if (isConsentField) {
     if (!(await locator.isChecked())) {
-      // Use force click if obstructed by overlays
+      await locator.click({ force: true }).catch(() => undefined);
+    }
+    return;
+  }
+
+  // Smart matching for Yes/No
+  if ((isPositive && labelIsPositive) || (isNegative && labelIsNegative) || label.includes(normalizedAnswer)) {
+    if (!(await locator.isChecked())) {
       await locator.click({ force: true }).catch(() => undefined);
     }
   }
@@ -511,7 +641,7 @@ async function resolveAnswer(
 ): Promise<string> {
   const question = field.label || field.name;
   const contextBuilder = new ContextBuilder(resumeJson, qaPairs);
-  const builtContext = contextBuilder.build(question, jobDescription);
+  const builtContext = contextBuilder.build(question, jobDescription, field.options);
   if (builtContext.exactQaAnswer) return builtContext.exactQaAnswer;
 
   const resumeValue = lookupResumeValue(field, resumeJson);
@@ -574,6 +704,11 @@ function getNestedValue(obj: any, path: string): any {
 }
 
 async function isFilled(field: Locator, tagName: string): Promise<boolean> {
+  if (tagName === "button-group") {
+    // Check for common 'selected' classes or attributes in Ashby/Bedrock
+    const count = await field.locator("button.active, button.selected, button[aria-pressed='true'], button.is-selected, .is-selected button").count().catch(() => 0);
+    return count > 0;
+  }
   const value = await field.inputValue().catch(() => "");
   if (tagName === "select") {
     return Boolean(value && value !== "0" && value.toLowerCase() !== "select");
@@ -593,7 +728,9 @@ async function fillSelect(field: Locator, answer: string): Promise<void> {
     const nText = normalizeText(text);
     const nValue = normalizeText(value);
 
-    if (nText.includes(normalizedAnswer) || normalizedAnswer.includes(nText) || (value && normalizedAnswer.includes(nValue))) {
+    // Prioritize exact/high-confidence matches from LLM
+    if (nText === normalizedAnswer || nValue === normalizedAnswer ||
+      nText.includes(normalizedAnswer) || normalizedAnswer.includes(nText)) {
       await field.selectOption({ label: text }).catch(() => field.selectOption(value)).catch(() => undefined);
       return;
     }
@@ -675,7 +812,154 @@ function extractAllowedSkills(resumeJson: Record<string, unknown>): string[] {
   return Array.from(new Set(values));
 }
 
+async function handleBinaryButtons(locator: Locator, answer: string, page: Page): Promise<void> {
+  const isYes = answer.toLowerCase().includes("yes") || answer.toLowerCase() === "y";
+  const targetText = isYes ? "Yes" : "No";
+
+  const buttons = locator.locator("button");
+  const count = await buttons.count();
+  for (let i = 0; i < count; i++) {
+    const btn = buttons.nth(i);
+    const text = await btn.textContent().catch(() => "");
+    if (text?.trim().toLowerCase() === targetText.toLowerCase()) {
+      await btn.click({ force: true }).catch(() => undefined);
+      return;
+    }
+  }
+}
+
 function extractKnownSkillTerms(answer: string): string[] {
   const matches = answer.match(/\b(JavaScript|TypeScript|Node\.js|Node|React|Angular|Vue|Python|Java|C\+\+|C#|Go|Ruby|PHP|SQL|PostgreSQL|MySQL|MongoDB|Docker|Kubernetes|AWS|Azure|GCP|Playwright|Selenium|REST|GraphQL|Git|Linux|HTML|CSS)\b/gi);
   return Array.from(new Set(matches ?? []));
+}
+
+async function scrollHumanLikeAndSearch(page: Page, scraper: Scraper): Promise<Locator | null> {
+  const logger = (scraper as any).page === page ? undefined : undefined;
+
+  for (let i = 0; i < 20; i++) {
+    try {
+      await page.bringToFront().catch(() => undefined);
+      const button = await scraper.findApplyButton(page.locator("body"));
+      if (button && await button.isVisible().catch(() => false)) return button;
+    } catch (err) {
+      if (err instanceof Error && err.message.includes("attached")) continue;
+    }
+
+    // Smooth step-by-step scroll (150px increments)
+    await page.evaluate(() => {
+      window.scrollBy({ top: 150, behavior: "smooth" });
+    }).catch(() => undefined);
+
+    await page.waitForTimeout(600 + Math.random() * 400);
+  }
+  return null;
+}
+
+async function resolveAutonomousLeadershipAction(
+  page: Page,
+  context: ApplicationContext,
+  jobDescription: string
+): Promise<string> {
+  const snapshots = await Promise.all(page.frames().map(async (frame) => {
+    try {
+      const interactables = await frame.evaluate(() => {
+        const elements = Array.from(document.querySelectorAll("button, a, [role='button'], h1, h2, h3, input[type='submit']"))
+          .filter(el => {
+            const rect = el.getBoundingClientRect();
+            return rect.width > 0 && rect.height > 0 && window.getComputedStyle(el).visibility !== "hidden";
+          });
+
+        return elements.map(el => {
+          const text = el.textContent?.trim().slice(0, 50) || (el as HTMLInputElement).value || el.getAttribute("aria-label") || "No label";
+          return `[${el.tagName}] "${text}"`;
+        });
+      });
+      return interactables;
+    } catch { return []; }
+  }));
+
+  const snapshot = snapshots.flat().slice(0, 60).join("\n");
+
+  const builder = new ContextBuilder(context.candidate.resumeJson, context.config.qaPairs);
+  const built = builder.build(`CURRENT UI ELEMENTS:\n${snapshot}\n\nWhat is the next best action to start/complete the application? (Exclude newsletters/alerts)`, jobDescription, [], "leadership");
+
+  return await runTask("Autonomous Analysis", async () => {
+    const response = await context.llmProvider.generateAnswer(built.prompt);
+    const actionMatch = response.match(/ACTION:\s*(\w+(:[\w\s]+)?)/i);
+    return actionMatch ? actionMatch[1].toUpperCase() : "WAIT";
+  });
+}
+
+async function handleLinkedInLogin(page: Page, context: ApplicationContext): Promise<void> {
+  if (page.isClosed()) return;
+  const logger = context.logger;
+
+  // 1. Detect and click "Sign in with Email" if it's the modal view
+  const signInWithEmailSelectors = [".contextual-sign-in-modal__sign-in-with-email-cta", "button:has-text('Sign in with Email')", "a:has-text('Sign in with Email')"];
+  for (const selector of signInWithEmailSelectors) {
+    const btn = page.locator(selector).first();
+    if (await btn.isVisible().catch(() => false)) {
+      logger.info(`LinkedIn modal detected via "${selector}". Clicking through...`);
+      await btn.click({ force: true }).catch(() => undefined);
+      await page.waitForTimeout(2000).catch(() => undefined);
+      break;
+    }
+  }
+
+  if (page.isClosed()) return;
+
+  // 2. Auth Wall Check
+  const isLoginPage = page.url().includes("linkedin.com/login") || await page.locator("form[data-id='sign-in-form'], .login__form").isVisible().catch(() => false);
+  const isJoinPrompt = page.url().includes("linkedin.com/signup") || await page.locator("h1:has-text('Join LinkedIn'), h2:has-text('Join LinkedIn'), h1:has-text('Sign in to see who you already know')").isVisible().catch(() => false);
+
+  if (isLoginPage || isJoinPrompt) {
+    if (!context.secrets.linkedInEmail || !context.secrets.linkedInPassword) {
+      logger.warn("LinkedIn login required but no credentials found. Please run 'wbox configure'.");
+      return;
+    }
+
+    logger.info("LinkedIn authentication required. Attempting auto-login...");
+
+    // REDIRECT: If it's a join wall, move to the real login page for a stable form
+    const isJoinWallLiteral = (await page.locator("h1").innerText().catch(() => "")).includes("Join LinkedIn now");
+    if (isJoinPrompt || isJoinWallLiteral) {
+      logger.info("Join wall detected. Forcing redirect to stable login page...");
+      await page.goto("https://www.linkedin.com/login", { waitUntil: "networkidle" }).catch(() => undefined);
+    }
+
+    if (page.isClosed()) return;
+
+    // 3. Fill Credentials
+    const emailInput = page.locator("#csm-v2_session_key, #username, #session_key, input[name='session_key']").first();
+    const passwordInput = page.locator("#csm-v2_session_password, #password, #session_password, input[name='session_password']").first();
+    const submitButton = page.locator("button[data-id='sign-in-form__submit-btn'], button[type='submit'], .login__form_action_container button, button:has-text('Sign in')").first();
+
+    if (await emailInput.isVisible().catch(() => false) && await passwordInput.isVisible().catch(() => false)) {
+      await typeHumanLike(page, emailInput, context.secrets.linkedInEmail);
+      await waitHumanPause(page, 200, 500);
+      if (page.isClosed()) return;
+
+      // EXPLICIT typing for password to avoid "Yes" bug
+      await passwordInput.focus().catch(() => undefined);
+      await passwordInput.fill("").catch(() => undefined); // Clear first
+      await typeHumanLike(page, passwordInput, context.secrets.linkedInPassword);
+
+      await waitHumanPause(page, 300, 700);
+      if (page.isClosed()) return;
+      await submitButton.click({ force: true }).catch(() => undefined);
+
+      // Wait for navigation and verify we've actually cleared the login wall
+      await page.waitForTimeout(5000).catch(() => undefined);
+
+      if (page.isClosed()) return;
+      const finalUrl = page.url();
+      if (finalUrl.includes("login") || finalUrl.includes("signup") || finalUrl.includes("checkpoint")) {
+        logger.warn(`LinkedIn login may have failed or hit 2FA. URL: ${finalUrl}`);
+      } else {
+        logger.info("LinkedIn login appears successful.");
+      }
+    } else {
+      logger.warn("LinkedIn login fields not visible after interaction.");
+    }
+  }
 }

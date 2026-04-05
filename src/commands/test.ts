@@ -54,6 +54,7 @@ async function runTestCommand(logger: Logger): Promise<void> {
       return dryRunFirstJob({
         browserContext: session.context,
         config,
+        secrets,
         candidate,
         llmProvider,
         analyticsClient,
