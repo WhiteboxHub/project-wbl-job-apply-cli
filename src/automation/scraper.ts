@@ -72,8 +72,7 @@ const FIELD_SELECTORS = [
   "input:not([type])",
   "input[type='file']",
   "input[type='radio']",
-  "input[type='checkbox']",
-  "button"
+  "input[type='checkbox']"
 ].join(", ");
 
 export class Scraper {
@@ -107,12 +106,15 @@ export class Scraper {
           continue;
         }
 
+        const url = await this.getJobUrl(applyButton);
+        if (!url) continue;
+
         snapshots.push({
           locator,
           title: await this.getJobTitle(locator),
           description: await this.getJobDescription(locator),
           applyButton,
-          url: await this.getJobUrl(applyButton)
+          url
         });
       }
 
@@ -284,6 +286,12 @@ export class Scraper {
     if (tagName === "a") {
       const href = await applyButton.getAttribute("href").catch(() => null);
       if (href && !href.startsWith("javascript:")) {
+        const lowerHref = href.toLowerCase();
+        // Ignore obviously non-job URLs
+        const noise = ["/reviews", "/cmp/", "/about", "/life-at", "/career-advice", "not-a-job"];
+        if (noise.some(n => lowerHref.includes(n)) && !lowerHref.includes("apply")) {
+          return undefined;
+        }
         return href;
       }
     }

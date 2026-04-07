@@ -80,6 +80,49 @@ VALUE:`
     };
   }
 
+  public buildAutonomousPrompt(pageStateJson: string, jobDescription: string, history: string[]): string {
+    const mergedContext = {
+      resume: this.resumeJson,
+      customQaPairs: this.qaPairs
+    };
+
+    return `You are the Lead Automation Engineer in control of a browser.
+Your goal is to complete the job application.
+
+STRICT RULES:
+- LEADERSHIP: If you are on a job description page, identify and CLICK the "Apply" or "Apply Now" button to start the process.
+- NAVIGATION: You are authorized to click "Next", "Continue", "Apply", or "Submit" to advance.
+- NO INDEXES: Do NOT use index-based targeting. Use labels, text, or placeholders.
+- FOCUS: Do not click social media links or unrelated site navigation.
+- LOGIN: If a login screen is visible, prioritize signing in.
+- WORKDAY: If Workday options exist, select "Autofill with Resume" or "Apply Manually". 
+- RECOVERY: If you are stuck in a loop, try an alternative button (e.g., "Apply Manually") or search for a form.
+
+CANDIDATE DATA (JSON):
+${JSON.stringify(mergedContext)}
+
+JOB DESCRIPTION:
+${jobDescription || "Not available"}
+
+ACTION HISTORY:
+${history.join("\n") || "No actions taken yet."}
+
+CURRENT UI STATE (JSON):
+${pageStateJson}
+
+Return JSON:
+{
+  "action": "click" | "fill" | "select" | "submit" | "skip",
+  "target": {
+    "text": "...",
+    "label": "...",
+    "placeholder": "..."
+  },
+  "value": "...",
+  "reason": "short explanation"
+}`;
+  }
+
   private findExactQaAnswer(question: string): string | null {
     const normalizedQuestion = normalize(question);
     const match = this.qaPairs.find((pair) => normalize(pair.question) === normalizedQuestion);
