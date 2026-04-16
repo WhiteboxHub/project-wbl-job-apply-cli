@@ -112,30 +112,30 @@ async function runConfigureCommand(logger: Logger): Promise<void> {
 
   const analyticsAnswers = analyticsToggle.enabled
     ? await inquirer.prompt([
-        {
-          type: "input",
-          name: "baseUrl",
-          message: "Analytics API base URL:",
-          default: currentConfig.analytics.baseUrl
-        },
-        {
-          type: "input",
-          name: "userId",
-          message: "Analytics userId:",
-          default: currentConfig.analytics.userId || credentials.username
-        },
-        {
-          type: "password",
-          name: "analyticsApiToken",
-          message: "Analytics API token (optional):",
-          mask: "*"
-        }
-      ])
+      {
+        type: "input",
+        name: "baseUrl",
+        message: "Analytics API base URL:",
+        default: currentConfig.analytics.baseUrl
+      },
+      {
+        type: "input",
+        name: "userId",
+        message: "Analytics userId:",
+        default: currentConfig.analytics.userId || credentials.username
+      },
+      {
+        type: "password",
+        name: "analyticsApiToken",
+        message: "Analytics API token (optional):",
+        mask: "*"
+      }
+    ])
     : {
-        baseUrl: "",
-        userId: credentials.username,
-        analyticsApiToken: ""
-      };
+      baseUrl: "",
+      userId: credentials.username,
+      analyticsApiToken: ""
+    };
 
   const automationAnswers = await inquirer.prompt([
     {
@@ -157,6 +157,20 @@ async function runConfigureCommand(logger: Logger): Promise<void> {
       default: currentConfig.automation.maxJobs,
       validate: (value: number) =>
         Number.isInteger(value) && value > 0 ? true : "Enter a positive integer."
+    }
+  ]);
+
+  const linkedInAnswers = await inquirer.prompt([
+    {
+      type: "input",
+      name: "linkedInEmail",
+      message: "LinkedIn Email (Optional, for auto-login):",
+    },
+    {
+      type: "password",
+      name: "linkedInPassword",
+      message: "LinkedIn Password (Optional):",
+      mask: "*"
     }
   ]);
 
@@ -188,7 +202,9 @@ async function runConfigureCommand(logger: Logger): Promise<void> {
     geminiApiKey: llmAnswers.geminiApiKey?.trim() || undefined,
     analyticsApiToken: analyticsToggle.enabled
       ? analyticsAnswers.analyticsApiToken?.trim() || undefined
-      : undefined
+      : undefined,
+    linkedInEmail: linkedInAnswers.linkedInEmail?.trim() || undefined,
+    linkedInPassword: linkedInAnswers.linkedInPassword?.trim() || undefined
   };
 
   await validateConfig(config, secrets, {
@@ -210,6 +226,14 @@ async function runConfigureCommand(logger: Logger): Promise<void> {
 
   if (secrets.analyticsApiToken) {
     await secretsManager.setSecret("analyticsApiToken", secrets.analyticsApiToken);
+  }
+
+  if (secrets.linkedInEmail) {
+    await secretsManager.setSecret("linkedInEmail", secrets.linkedInEmail);
+  }
+
+  if (secrets.linkedInPassword) {
+    await secretsManager.setSecret("linkedInPassword", secrets.linkedInPassword);
   }
 
   logger.success("Configuration saved successfully.");

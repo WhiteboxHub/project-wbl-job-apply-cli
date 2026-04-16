@@ -180,7 +180,7 @@ Content-Type: application/json
 ```bash
 npm install
 npm run build
-npm run dev -- --help
+wbox --help
 ```
 
 ## Git Ignore

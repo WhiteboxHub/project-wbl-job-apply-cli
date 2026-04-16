@@ -90,7 +90,7 @@ class FileSecretBackend implements SecretBackend {
 }
 
 class KeytarBackend implements SecretBackend {
-  public constructor(private readonly keytar: KeytarModule) {}
+  public constructor(private readonly keytar: KeytarModule) { }
 
   public async setSecret(account: SecretKey, value: string): Promise<void> {
     await this.keytar.setPassword(SERVICE, account, value);
@@ -130,18 +130,22 @@ export class SecretsManager {
   }
 
   public async loadSecrets(): Promise<SecretsConfig> {
-    const [password, openaiApiKey, geminiApiKey, analyticsApiToken] = await Promise.all([
+    const [password, openaiApiKey, geminiApiKey, analyticsApiToken, linkedInEmail, linkedInPassword] = await Promise.all([
       this.getSecret("password"),
       this.getSecret("openaiApiKey"),
       this.getSecret("geminiApiKey"),
-      this.getSecret("analyticsApiToken")
+      this.getSecret("analyticsApiToken"),
+      this.getSecret("linkedInEmail"),
+      this.getSecret("linkedInPassword")
     ]);
 
     return {
       password: password ?? undefined,
       openaiApiKey: openaiApiKey ?? undefined,
       geminiApiKey: geminiApiKey ?? undefined,
-      analyticsApiToken: analyticsApiToken ?? undefined
+      analyticsApiToken: analyticsApiToken ?? undefined,
+      linkedInEmail: linkedInEmail ?? undefined,
+      linkedInPassword: linkedInPassword ?? undefined
     };
   }
 
@@ -150,7 +154,9 @@ export class SecretsManager {
       this.deleteSecret("password"),
       this.deleteSecret("openaiApiKey"),
       this.deleteSecret("geminiApiKey"),
-      this.deleteSecret("analyticsApiToken")
+      this.deleteSecret("analyticsApiToken"),
+      this.deleteSecret("linkedInEmail"),
+      this.deleteSecret("linkedInPassword")
     ]);
   }
 
